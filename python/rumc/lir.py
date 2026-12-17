@@ -141,7 +141,12 @@ def _verify_spec(spec: str, args: list[Shape], result: Shape) -> None:
 
 
 def verify_lir(layout: Layout) -> None:
-    _check(layout.version == RUM_IR_VERSION and not layout.holes, "unknown layout")
+    _check(
+        type(layout.version) is int
+        and layout.version == RUM_IR_VERSION
+        and not layout.holes,
+        "unknown layout",
+    )
     _check(
         all(s.shape == shape(s.ty) for s in (*layout.inputs, layout.output)),
         "incorrect signature",
@@ -154,11 +159,14 @@ def verify_lir(layout: Layout) -> None:
         _check(
             b.name.isidentifier()
             and 0 < prod(b.shape) <= _U64
-            and all(x > 0 for x in b.shape),
+            and all(type(x) is int and x > 0 for x in b.shape),
             "bad buffer metadata",
         )
         _check(
-            all(0 <= i < prod(b.shape) and v == 1 for i, v in b.entries)
+            all(
+                type(i) is int and 0 <= i < prod(b.shape) and type(v) is int and v == 1
+                for i, v in b.entries
+            )
             and len({i for i, _ in b.entries}) == len(b.entries),
             "bad sparse entries",
         )
@@ -172,12 +180,20 @@ def verify_lir(layout: Layout) -> None:
         args = [layout.plan[j].shape for j in op.args]
         uses.update(op.args)
         _check(
+            (op.tag == "Input" or op.slot == -1)
+            and (op.tag == "Basis" or op.index == -1)
+            and (op.tag == "ConstTensor" or op.buf == "")
+            and (op.tag == "Einsum" or op.spec == ""),
+            f"unexpected op metadata %{i}",
+        )
+        _check(
             all(type(a) is int and a > 0 for a in op.shape) and prod(op.shape) <= _U64,
             f"bad shape %{i}",
         )
         if op.tag == "Input":
             _check(
                 not args
+                and type(op.slot) is int
                 and 0 <= op.slot < len(layout.inputs)
                 and op.shape == layout.inputs[op.slot].shape,
                 f"bad slot %{i}",
@@ -185,7 +201,11 @@ def verify_lir(layout: Layout) -> None:
             slots.append(op.slot)
         elif op.tag == "Basis":
             _check(
-                not args and op.shape == (2,) and op.index in (0, 1), "bad Bool basis"
+                not args
+                and op.shape == (2,)
+                and type(op.index) is int
+                and op.index in (0, 1),
+                "bad Bool basis",
             )
         elif op.tag == "ConstTensor":
             _check(

@@ -19,7 +19,6 @@ SELECT = "def s:(Bool->Bool)->Bool = fun k:Bool->Bool. k false"
 HIGH = "def high: ((Bool -> Bool) -> Bool) -> (Bool -> Bool) -> Bool = fun h:(Bool -> Bool) -> Bool. fun k: Bool -> Bool. h k"
 OPEN = (IDENTITY, APPLY, TRACE, COMPOSE, SELECT, HIGH)
 F64 = torch.float64
-DEVICES = ["cpu", "cuda"] if os.environ.get("RUM_REQUIRE_CUDA") == "1" else ["cpu"]
 
 
 def test_dense_corpus():
@@ -57,12 +56,10 @@ def test_decode():
         rumc.decode(torch.zeros(3), rumc.BOOL)
 
 
-@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("batch", [1, 3, 128])
-def test_device_matrix(device, batch):
+def test_device_matrix(batch):
+    device = "cpu"
     dtypes = [torch.float32, F64]
-    if device == "cuda":
-        dtypes += [torch.float16, torch.bfloat16]
     for dtype in dtypes:
         mod = rumc.compile(APPLY, dtype=dtype, device=device)
         w = torch.tensor([[0, 1], [1, 0]], dtype=dtype, device=device).expand(

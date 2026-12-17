@@ -154,7 +154,14 @@ def test_many_nested_groups_without_recursion():
 
 def test_long_applications_without_recursion():
     src = "def x:Bool=" + "(fun x:Bool.x) (" * 1100 + "true" + ")" * 1100
-    assert evaluate(check(pretty(parse(src)))) == VTrue()
+    ast = parse(src)
+    printed = parse(pretty(ast))
+    try:
+        equal = ast == printed
+    except RecursionError as problem:
+        raise AssertionError("AST comparison must handle deep terms") from problem
+    assert equal
+    assert evaluate(check(printed)) == VTrue()
 
 
 @settings(max_examples=100, derandomize=True, deadline=None, database=None)

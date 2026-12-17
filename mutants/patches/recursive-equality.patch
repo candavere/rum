@@ -1,0 +1,12 @@
+--- a/python/rumc/frontend.py
++++ b/python/rumc/frontend.py
+@@ -115,7 +115,8 @@
+                 len(b.children),
+             ):
+                 return False
+-            work.extend(zip(a.children, b.children, strict=True))
++            if a.children != b.children:
++                return False
+         return True
+ 
+ 

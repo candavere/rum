@@ -91,7 +91,7 @@ class _Token:
     span: Span
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class Expr:
     kind: str
     span: Span = field(compare=False)
@@ -99,6 +99,24 @@ class Expr:
     param: Type | None = None
     children: tuple[Expr, ...] = ()
     name_span: Span | None = field(default=None, compare=False)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Expr):
+            return NotImplemented
+        work: list[tuple[Expr, Expr]] = [(self, other)]
+        while work:
+            a, b = work.pop()
+            if a is b:
+                continue
+            if (a.kind, a.name, a.param, len(a.children)) != (
+                b.kind,
+                b.name,
+                b.param,
+                len(b.children),
+            ):
+                return False
+            work.extend(zip(a.children, b.children, strict=True))
+        return True
 
 
 @dataclass(frozen=True, slots=True)

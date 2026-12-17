@@ -25,7 +25,7 @@ rumc = ["py.typed"]
 
 [dependency-groups]
 dev = ["ruff", "pyright", "setuptools==78.1.0", "wheel==0.48.0"]
-test = ["pytest", "hypothesis", "numpy==2.4.6; python_version >= '3.12'", "numpy>=1.26; python_version < '3.12'"]
+test = ["cajal @ git+https://github.com/joeyginorio/compiling-to-recurrent-neurons@8f1fad9f11646fb86ed48349d1ee631eb43ceb15; python_version >= '3.12'", "pytest", "hypothesis", "numpy==2.4.6; python_version >= '3.12'", "numpy>=1.26; python_version < '3.12'"]
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers -p no:cacheprovider"

@@ -57,3 +57,23 @@ For a GPU run, use the cu128 extra instead of cpu, then set
 `RUM_REQUIRE_CUDA=1` for pytest. A CPU run is not a device qualification.
 The mutation runner checks an unmodified baseline, then applies each
 registered patch in isolation and requires the named test to detect it.
+
+## Automated checks
+
+For CUDA tests on Linux, use Python 3.12, uv, and just:
+
+```sh
+uv sync --locked --python 3.12 --extra cu128 --group dev --group test
+just check-cuda
+```
+
+The command requires a working CUDA device and writes per-command exit status
+and timing to `results/cuda.jsonl`. It fails on the first unsuccessful
+check. It does not treat unavailable CUDA or an omitted device suite as a
+pass. The executable without just is
+`uv run --no-sync python tools/run_checks.py --target cuda`.
+
+For CPU development on Linux x86-64, use
+`uv sync --locked --python 3.12 --extra cpu --group dev --group test`
+followed by `just check-cpu`. CPU checks write `results/cpu.jsonl` and do
+not qualify as target validation.

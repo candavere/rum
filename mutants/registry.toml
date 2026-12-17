@@ -53,3 +53,10 @@ killed_by = "tests/test_oracles.py::test_gradient_precision"
 target = "python/rumc/_materialize.py"
 patch = "precision.patch"
 description = "Downcast the output to float32"
+
+[[mutant]]
+id = "recursive-equality"
+killed_by = "tests/test_frontend.py::test_long_applications_without_recursion"
+target = "python/rumc/frontend.py"
+patch = "recursive-equality.patch"
+description = "Compare children through recursion instead of an explicit stack"

@@ -1,0 +1,76 @@
+"""Run each applicable check, recording the command, status and duration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON = sys.executable
+CUDA_PROBE = """import sys
+import torch
+if not torch.cuda.is_available():
+    sys.exit("CUDA acceptance failed: torch.cuda.is_available() is false")
+if torch.version.cuda != "12.8":
+    sys.exit(f"CUDA acceptance requires the cu128 build, found {torch.version.cuda}")
+print(torch.__version__)
+torch.ones(2, device="cuda", dtype=torch.float32).sum().item()
+"""
+
+
+def commands(target: str) -> list[list[str]]:
+    checks: list[list[str]] = []
+    if target == "cuda":
+        checks.append([PYTHON, "-c", CUDA_PROBE])
+    checks.extend(
+        [
+            [PYTHON, "-m", "ruff", "check", "--no-cache", "python", "tests", "tools"],
+            [PYTHON, "-m", "pyright", "--pythonpath", PYTHON],
+            [PYTHON, "-m", "pytest", "-q", "--ignore=tests/test_cuda.py"],
+            [PYTHON, "tools/run_mutants.py"],
+        ]
+    )
+    if target == "cuda":
+        checks.append([PYTHON, "-m", "pytest", "-q", "tests/test_cuda.py"])
+    return checks
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=("cpu", "cuda"), required=True)
+    parser.add_argument("--results", type=Path)
+    args = parser.parse_args()
+    target: str = args.target
+    path = args.results or ROOT / "results" / (target + ".jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, RUM_REQUIRE_CUDA="1" if target == "cuda" else "0")
+    with path.open("w", encoding="utf-8") as stream:
+        stream.write(
+            json.dumps({"target": target}) + "\n"
+        )
+        for cmd in commands(target):
+            display = ["python" if arg == PYTHON else arg for arg in cmd]
+            print(f"+ {display!r}", flush=True)
+            start = time.monotonic()
+            try:
+                status = subprocess.run(cmd, env=env, cwd=ROOT, check=False).returncode
+            except OSError as exc:
+                print(str(exc), file=sys.stderr)
+                status = 127
+            elapsed = round(time.monotonic() - start, 3)
+            stream.write(
+                json.dumps({"command": display, "exit": status, "seconds": elapsed}) + "\n"
+            )
+            stream.flush()
+            if status:
+                return status if status > 0 else 128 - status
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
