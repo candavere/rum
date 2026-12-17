@@ -37,7 +37,7 @@ class CompiledModule(nn.Module):
     """The frozen compiled weights compute the program in true-first coordinates.
 
     Each input must be either unbatched or carry one consistent leading batch
-    axis. This implementation accepts only the closed Boolean/function language.
+    axis. This implementation accepts only the closed Boolean, vector and function language.
     """
 
     _target: Tensor
@@ -186,6 +186,10 @@ class CompiledModule(nn.Module):
             )
         if not dims:
             return self.forward()
+        if not size:
+            return self._target.new_empty(
+                self.signature.output.shape + tuple(reversed(dims))
+            )
         # Avoid constructing an identity of size product(dims) squared.
         width = min(1024, max(1, self._budget // sum(dims)))
         outputs: list[Tensor] = []

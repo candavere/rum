@@ -10,7 +10,7 @@ from torch import Tensor
 
 from ._materialize import Device, target, validate_pair
 from .errors import RumError, RumEvalError, RumShapeError
-from .evaluate import Value, VClosure, VFalse, VTrue
+from .evaluate import Value, VClosure, VFalse, VTrue, VVec
 from .frontend import BOOL, Node, Type
 from .lir import dim, shape
 
@@ -45,6 +45,12 @@ def _interpret(node: Node, bindings: dict[int, Tensor], anchor: Tensor) -> Tenso
         return bindings[node.binder]
     if node.kind in ("True", "False"):
         return anchor.new_tensor([1, 0] if node.kind == "True" else [0, 1])
+    if node.kind == "If":
+        c, t, f = node.children
+        selector = _interpret(c, bindings, anchor)
+        return selector[0] * _interpret(t, bindings, anchor) + selector[1] * _interpret(
+            f, bindings, anchor
+        )
     if node.kind == "App":
         fn, arg = node.children
         result = (
@@ -63,7 +69,7 @@ def _interpret(node: Node, bindings: dict[int, Tensor], anchor: Tensor) -> Tenso
                 node.children[0], {**bindings, node.binder: coordinate}, anchor
             ).flatten()
         )
-    return torch.stack(columns, dim=1)
+    return torch.stack(columns, dim=1) if columns else anchor.new_empty(shape(node.ty))
 
 
 def encode(
@@ -73,13 +79,19 @@ def encode(
     _guard(ty)
     if ty == BOOL and isinstance(v, (VTrue, VFalse)):
         return anchor.new_tensor([1, 0] if isinstance(v, VTrue) else [0, 1])
+    if isinstance(v, VVec) and ty.kind == "Vec" and len(v.data) == ty.size:
+        return anchor.new_tensor(v.data)
     if isinstance(v, FiniteMap) and v.ty == ty and tuple(v.matrix.shape) == shape(ty):
         return v.matrix.to(device=device, dtype=dtype).clone()
     if isinstance(v, VClosure) and v.fn.ty == ty:
         env = {
             k: encode(
                 x,
-                x.fn.ty if isinstance(x, VClosure) else BOOL,
+                x.fn.ty
+                if isinstance(x, VClosure)
+                else Type("Vec", size=len(x.data))
+                if isinstance(x, VVec)
+                else BOOL,
                 device=device,
                 dtype=dtype,
             )
@@ -97,6 +109,10 @@ def decode(t: Tensor, ty: Type, *, atol: float = 0.0) -> Value | FiniteMap:
         raise RumShapeError(
             f"decoding {ty} expected {shape(ty)}, found {tuple(t.shape)}"
         )
+    if ty.kind == "Vec":
+        if not torch.isfinite(t).all().item():
+            raise RumEvalError("vector is not finite")
+        return VVec(tuple(float(t[i].item()) for i in range(t.numel())))
     if ty.kind == "Fun":
         if not torch.isfinite(t).all().item():
             raise RumEvalError("function matrix is not finite")

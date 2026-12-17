@@ -37,15 +37,28 @@ class Type:
     kind: str
     arg: Type | None = None
     result: Type | None = None
+    size: int | None = None
     _hash: int = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.kind == "Fun":
+        if self.kind == "Vec":
+            if (
+                type(self.size) is not int
+                or not 0 <= self.size < 2**32
+                or self.arg is not None
+                or self.result is not None
+            ):
+                raise ValueError("Vec needs a u32 dimension")
+        elif self.size is not None:
+            raise ValueError("Only Vec takes a size")
+        elif self.kind == "Fun":
             if not isinstance(self.arg, Type) or not isinstance(self.result, Type):
                 raise ValueError("Fun needs a domain and a codomain")
         elif self.kind != "Bool" or self.arg is not None or self.result is not None:
-            raise ValueError("expected Bool or Fun")
-        object.__setattr__(self, "_hash", hash((self.kind, self.arg, self.result)))
+            raise ValueError("expected Bool, Vec or Fun")
+        object.__setattr__(
+            self, "_hash", hash((self.kind, self.arg, self.result, self.size))
+        )
 
     def __hash__(self) -> int:
         return self._hash
@@ -58,7 +71,11 @@ class Type:
             left, right = work.pop()
             if left is right:
                 continue
-            if left.kind != right.kind or hash(left) != hash(right):
+            if (
+                left.kind != right.kind
+                or left.size != right.size
+                or hash(left) != hash(right)
+            ):
                 return False
             if left.arg and left.result and right.arg and right.result:
                 work.extend(((left.arg, right.arg), (left.result, right.result)))
@@ -78,7 +95,7 @@ class Type:
                 else:
                     work.append(item.arg)
             else:
-                out.append("Bool")
+                out.append("Bool" if item.size is None else f"Vec[{item.size}]")
         return "".join(out)
 
 
@@ -249,8 +266,18 @@ class _Parser:
                 self.take("(")
                 groups.append([])
                 continue
-            self.take("Bool")
-            groups[-1].append(BOOL)
+            if self.token.value == "Vec":
+                self.take("Vec")
+                self.take("[")
+                numeral = self.token.value
+                if not numeral.isdecimal():
+                    raise self.expected("a vector dimension")
+                self.take(numeral)
+                self.take("]")
+                groups[-1].append(Type("Vec", size=int(numeral.lstrip("0") or "0")))
+            else:
+                self.take("Bool")
+                groups[-1].append(BOOL)
             while self.token.value != "->":
                 chain = groups.pop()
                 result = chain.pop()
@@ -272,7 +299,24 @@ class _Parser:
             action, start, binder, param = tasks.pop()
             token = self.token
             word = token.value
-            if action == "term" and word == "fun":
+            if action == "term" and word == "if":
+                self.take("if")
+                tasks.extend(
+                    (
+                        ("conditional", token.span.start, None, None),
+                        ("term", 0, None, None),
+                        ("else", 0, None, None),
+                        ("term", 0, None, None),
+                        ("then", 0, None, None),
+                        ("term", 0, None, None),
+                    )
+                )
+            elif action in ("then", "else"):
+                self.take(action)
+            elif action == "conditional":
+                no, yes, pred = values.pop(), values.pop(), values.pop()
+                values.append(Expr("If", self.span(start), children=(pred, yes, no)))
+            elif action == "term" and word == "fun":
                 self.take("fun")
                 name = self.take("identifier")
                 self.take(":")
@@ -358,6 +402,9 @@ def pretty(program: Program | TypedProgram) -> str:
             arg = term.param if isinstance(term, Expr) else term.ty.arg
             out.append(f"fun {term.name}: {arg}. ")
             stack.append(term.children[0])
+        elif term.kind == "If":
+            pred, yes, no = term.children
+            stack.extend((no, " else ", yes, " then ", pred, "if "))
         elif term.kind == "App":
             fn, arg_expr = term.children
             stack.extend((")", arg_expr, ") (", fn, "("))
@@ -430,6 +477,7 @@ def check(program: Program | str) -> TypedProgram:
     types: dict[Type, Type] = {}
     contexts: dict[tuple[int, ...], tuple[int, ...]] = {}
     built: list[tuple[Node, dict[int, Span]]] = []
+    names: dict[int, str] = {}
     for index, (expr, binding) in enumerate(_resolve(p.root)):
         uses: dict[int, Span] = {}
         children: tuple[Node, ...] = ()
@@ -437,6 +485,7 @@ def check(program: Program | str) -> TypedProgram:
             ty = BOOL
         elif expr.kind == "Var" and binding:
             ty = binding.ty
+            names[binding.id] = expr.name or ""
             uses[binding.id] = expr.name_span or expr.span
         elif expr.kind == "Fun" and binding:
             body, uses = built.pop()
@@ -476,6 +525,43 @@ def check(program: Program | str) -> TypedProgram:
             ty = fn.ty.result
             uses.update(other)
             children = (fn, arg)
+        elif expr.kind == "If":
+            no, right = built.pop()
+            yes, left = built.pop()
+            pred, uses = built.pop()
+            if pred.ty != BOOL:
+                raise Diagnostic(
+                    "R0206",
+                    f"expected Bool condition, found {pred.ty}",
+                    pred.span,
+                    "Use a Bool selector.",
+                )
+            for branch_uses in (left, right):
+                overlap = uses.keys() & branch_uses.keys()
+                if overlap:
+                    key = min(overlap, key=lambda k: branch_uses[k].start)
+                    raise Diagnostic(
+                        "R0201",
+                        f"variable {names[key]} used twice",
+                        branch_uses[key],
+                        "rum is linear: each variable is used once. Use it in one place, or in both branches of an if.",
+                        related=(uses[key],),
+                    )
+            if yes.ty != no.ty:
+                raise _mismatch(yes.ty, no.ty, no.span, yes.span)
+            difference = sorted(left.keys() ^ right.keys())
+            if difference:
+                variables = ", ".join(names[k] for k in difference)
+                raise Diagnostic(
+                    "R0205",
+                    f"if branches use different variables: {variables}",
+                    no.span,
+                    "Use the same linear inputs in the two branches.",
+                    related=(yes.span,),
+                )
+            uses.update(left)
+            ty = yes.ty
+            children = (pred, yes, no)
         else:
             raise Diagnostic(
                 "R0001",
@@ -511,7 +597,8 @@ def verify_tir(p: TypedProgram) -> None:
     end = len(p.source.encode("utf-8"))
     if root.ty != p.ty or root.ctx != ():
         raise IrViolation(root, "root must be closed at its declared type")
-    ids: set[int] = set()
+    ids: dict[int, Node] = {}
+    active: set[int] = set()
     binders: set[int] = set()
     scope: dict[int, tuple[str, Type]] = {}
     names: set[str] = set()
@@ -520,12 +607,12 @@ def verify_tir(p: TypedProgram) -> None:
         n, leaving = work.pop()
         b = n.binder
         if leaving:
-            if b is not None:
+            active.remove(n.id)
+            if n.kind == "Fun" and b is not None:
                 names.remove(scope.pop(b)[0])
             continue
-        if type(n.id) is not int or not 0 <= n.id < 2**32 or n.id in ids:
-            raise IrViolation(n, "invalid or repeated node id")
-        ids.add(n.id)
+        if type(n.id) is not int or not 0 <= n.id < 2**32 or n.id in active:
+            raise IrViolation(n, "invalid node id or cycle")
         if n.span.filename != p.filename or not 0 <= n.span.start < n.span.end <= end:
             raise IrViolation(n, "span outside source")
         if (
@@ -533,7 +620,16 @@ def verify_tir(p: TypedProgram) -> None:
             or tuple(sorted(set(n.ctx))) != n.ctx
         ):
             raise IrViolation(n, "context is not a sorted set of in-scope binders")
-        arity = {"True": 0, "False": 0, "Var": 0, "Fun": 1, "App": 2}
+        # A DAG edge must resolve to the exact previously verified object.
+        # Its entire free context must still be in scope at this new use.
+        if n.id in ids:
+            if ids[n.id] is not n:
+                raise IrViolation(n, "different nodes share an id")
+            continue
+        ids[n.id] = n
+        active.add(n.id)
+        work.append((n, True))
+        arity = {"True": 0, "False": 0, "Var": 0, "Fun": 1, "App": 2, "If": 3}
         if arity.get(n.kind) != len(n.children):
             raise IrViolation(n, "unknown node kind or wrong arity")
         if n.kind in ("Var", "Fun"):
@@ -561,7 +657,16 @@ def verify_tir(p: TypedProgram) -> None:
             binders.add(b)
             names.add(n.name)
             scope[b] = (n.name, n.ty.arg)
-            work.append((n, True))
+        elif n.kind == "If":
+            pred, yes, no = n.children
+            if pred.ty != BOOL or yes.ty != no.ty or n.ty != yes.ty:
+                raise IrViolation(n, "conditional types disagree")
+            if (
+                yes.ctx != no.ctx
+                or not set(pred.ctx).isdisjoint(yes.ctx)
+                or set(n.ctx) != {*pred.ctx, *yes.ctx}
+            ):
+                raise IrViolation(n, "conditional context is not an exact split")
         else:
             fn, arg = n.children
             if fn.ty.arg != arg.ty or fn.ty.result != n.ty:

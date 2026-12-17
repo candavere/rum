@@ -15,7 +15,7 @@ from .errors import (
     RumModeError,
     RumShapeError,
 )
-from .evaluate import Value, VClosure, VFalse, VTrue, evaluate
+from .evaluate import Value, VClosure, VFalse, VTrue, VVec, evaluate
 from .frontend import (
     BOOL,
     Diagnostic,
@@ -29,6 +29,7 @@ from .frontend import (
     pretty,
     verify_tir,
 )
+from .normalize import normalize
 
 __version__ = "0.1.0.dev0"
 
@@ -58,6 +59,7 @@ __all__ = [
     "VClosure",
     "VFalse",
     "VTrue",
+    "VVec",
     "Value",
     "check",
     "compile",
@@ -65,6 +67,7 @@ __all__ = [
     "encode",
     "evaluate",
     "make_layout",
+    "normalize",
     "parse",
     "pretty",
     "verify_lir",

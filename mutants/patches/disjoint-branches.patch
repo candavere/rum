@@ -1,0 +1,20 @@
+--- a/python/rumc/frontend.py
++++ b/python/rumc/frontend.py
+@@ -550,7 +550,7 @@
+             if yes.ty != no.ty:
+                 raise _mismatch(yes.ty, no.ty, no.span, yes.span)
+             difference = sorted(left.keys() ^ right.keys())
+-            if difference:
++            if difference and not left.keys().isdisjoint(right):
+                 variables = ", ".join(names[k] for k in difference)
+                 raise Diagnostic(
+                     "R0205",
+@@ -559,7 +559,7 @@
+                     "Use the same linear inputs in the two branches.",
+                     related=(yes.span,),
+                 )
+-            uses.update(left)
++            uses.update(left | right)
+             ty = yes.ty
+             children = (pred, yes, no)
+         else:

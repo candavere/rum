@@ -41,12 +41,19 @@ def _width(ty: Type) -> int:
 
 
 def dim(ty: Type) -> int:
-    n = _width(ty)
-    if n >= 64:
-        raise _fail(
-            "R0401", f"dimension 2^{n} for {ty} exceeds u64", "Factor the type."
-        )
-    return 1 << n
+    total = 1
+    work = [ty]
+    while work:
+        t = work.pop()
+        if t.arg is not None and t.result is not None:
+            work.extend((t.arg, t.result))
+        else:
+            total *= 2 if t.size is None else t.size
+            if total > _U64:
+                raise _fail(
+                    "R0401", f"dimension for {ty} exceeds u64", "Factor the type."
+                )
+    return total
 
 
 def shape(ty: Type) -> Shape:
@@ -79,6 +86,15 @@ class Op:
     index: int = -1
     buf: str = ""
     spec: str = ""
+    ty: Type | None = None
+    branches: tuple[Region, ...] = ()
+
+
+@dataclass(frozen=True)
+class Region:
+    params: tuple[Slot, ...]
+    plan: tuple[Op, ...]
+    result: int
 
 
 @dataclass(frozen=True)
@@ -96,21 +112,40 @@ def canonical(lay: Layout) -> bytes:
     def sig(slot: Slot) -> tuple[str, Shape]:
         return str(slot.ty), slot.shape
 
+    def flat(op: Op) -> tuple[object, ...]:
+        legacy = (op.tag, op.args, op.shape, op.slot, op.index, op.buf, op.spec)
+        return (
+            legacy
+            if op.ty is None and not op.branches
+            else (*legacy, str(op.ty), len(op.branches))
+        )
+
+    def payload(row: object) -> bytes:
+        return json.dumps(row, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+    def nested(plan: tuple[Op, ...]) -> bytes:
+        stream = bytearray()
+        for op in plan:
+            for branch in op.branches:
+                body = payload(
+                    (
+                        [sig(p) for p in branch.params],
+                        [flat(q) for q in branch.plan],
+                        branch.result,
+                    )
+                ) + nested(branch.plan)
+                stream.extend(len(body).to_bytes(8, "little"))
+                stream.extend(body)
+        return bytes(stream)
+
     fields = (
         [sig(s) for s in lay.inputs],
         sig(lay.output),
         [(b.name, b.shape, b.entries) for b in lay.buffers],
-        [
-            (op.tag, op.args, op.shape, op.slot, op.index, op.buf, op.spec)
-            for op in lay.plan
-        ],
+        [flat(op) for op in lay.plan],
         lay.holes,
     )
-    return lay.version.to_bytes(4, "little") + json.dumps(
-        fields,
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("ascii")
+    return lay.version.to_bytes(4, "little") + payload(fields) + nested(lay.plan)
 
 
 def _check(ok: bool, msg: str) -> None:
@@ -151,15 +186,15 @@ def verify_lir(layout: Layout) -> None:
         all(s.shape == shape(s.ty) for s in (*layout.inputs, layout.output)),
         "incorrect signature",
     )
-    _check(layout.output.ty == BOOL, "expected fully applied output")
+    _check(layout.output.ty.kind in ("Bool", "Vec"), "expected fully applied output")
     _check(bool(layout.plan) and layout.plan[-1].tag == "Output", "missing Output")
     data = {b.name: b for b in layout.buffers}
     _check(len(data) == len(layout.buffers), "duplicate buffer name")
     for b in data.values():
         _check(
             b.name.isidentifier()
-            and 0 < prod(b.shape) <= _U64
-            and all(type(x) is int and x > 0 for x in b.shape),
+            and 0 <= prod(b.shape) <= _U64
+            and all(type(x) is int and 0 <= x <= _U64 for x in b.shape),
             "bad buffer metadata",
         )
         _check(
@@ -170,65 +205,144 @@ def verify_lir(layout: Layout) -> None:
             and len({i for i, _ in b.entries}) == len(b.entries),
             "bad sparse entries",
         )
-    uses: Counter[int] = Counter()
-    slots: list[int] = []
     used_buffers: set[str] = set()
-    for i, op in enumerate(layout.plan):
+    typed = any(op.ty is not None or op.branches for op in layout.plan)
+
+    def scope(
+        plan: tuple[Op, ...],
+        params: tuple[Slot, ...],
+        result: int,
+        expected: Slot,
+        *,
+        local: bool,
+    ) -> None:
+        uses: Counter[int] = Counter()
+        slots: list[int] = []
         _check(
-            all(type(j) is int and 0 <= j < i for j in op.args), f"bad reference %{i}"
+            type(result) is int and result == len(plan) - 1 and result >= 0,
+            "invalid result reference",
         )
-        args = [layout.plan[j].shape for j in op.args]
-        uses.update(op.args)
+        for i, op in enumerate(plan):
+            _check(
+                all(type(j) is int and 0 <= j < i for j in op.args),
+                f"bad reference %{i}",
+            )
+            refs = [plan[j] for j in op.args]
+            args = [r.shape for r in refs]
+            uses.update(op.args)
+            _check(
+                (op.tag in ("Input", "Param") or op.slot == -1)
+                and (op.tag == "Basis" or op.index == -1)
+                and (op.tag == "ConstTensor" or op.buf == "")
+                and (op.tag == "Einsum" or op.spec == "")
+                and (op.tag == "IfRegion" or not op.branches),
+                f"unexpected op metadata %{i}",
+            )
+            _check(
+                all(type(a) is int and 0 <= a <= _U64 for a in op.shape)
+                and prod(op.shape) <= _U64,
+                f"bad shape %{i}",
+            )
+            if op.tag in ("Input", "Param"):
+                _check(
+                    op.tag == ("Param" if local else "Input"),
+                    "implicit module input or invalid parameter scope",
+                )
+                _check(
+                    not args
+                    and type(op.slot) is int
+                    and 0 <= op.slot < len(params)
+                    and op.shape == params[op.slot].shape
+                    and (not typed or op.ty == params[op.slot].ty),
+                    f"bad slot %{i}",
+                )
+                slots.append(op.slot)
+            elif op.tag == "Basis":
+                _check(
+                    not args
+                    and op.shape == (2,)
+                    and type(op.index) is int
+                    and op.index in (0, 1)
+                    and (not typed or op.ty == BOOL),
+                    "bad Bool basis",
+                )
+            elif op.tag == "ConstTensor":
+                _check(
+                    not args and op.buf in data and data[op.buf].shape == op.shape,
+                    "unknown constant",
+                )
+                used_buffers.add(op.buf)
+            elif op.tag == "Reshape":
+                _check(
+                    len(args) == 1 and prod(args[0]) == prod(op.shape), "bad reshape"
+                )
+                _check(not typed or op.ty == refs[0].ty, "reshape changes type")
+            elif op.tag == "Einsum":
+                _verify_spec(op.spec, args, op.shape)
+                if typed:
+                    _check(
+                        len(refs) == 2
+                        and refs[0].ty is not None
+                        and refs[0].ty.kind == "Fun"
+                        and refs[0].ty.arg == refs[1].ty
+                        and refs[0].ty.result == op.ty,
+                        "ill-typed contraction",
+                    )
+                    _check(op.spec == "...ij,...j->...i", "invalid application")
+            elif op.tag == "IfRegion":
+                _check(
+                    bool(refs) and refs[0].ty == BOOL and args[0] == (2,),
+                    "invalid If selector",
+                )
+                _check(len(set(op.args)) == len(op.args), "duplicate region operand")
+                _check(
+                    len(op.branches) == 2 and op.ty is not None,
+                    "missing branch or output type",
+                )
+                assert op.ty is not None
+                _check(op.shape == shape(op.ty), "invalid region result shape")
+                for branch in op.branches:
+                    _check(
+                        len(branch.params) == len(refs) - 1
+                        and all(
+                            p.ty == r.ty and p.shape == r.shape == shape(p.ty)
+                            for p, r in zip(branch.params, refs[1:], strict=True)
+                        ),
+                        "branch signature mismatch",
+                    )
+                    scope(
+                        branch.plan,
+                        branch.params,
+                        branch.result,
+                        Slot("result", op.ty, op.shape),
+                        local=True,
+                    )
+            elif op.tag == "Output":
+                _check(
+                    not local
+                    and i == result
+                    and args == [expected.shape]
+                    and op.shape == expected.shape
+                    and (not typed or refs[0].ty == expected.ty),
+                    "bad output",
+                )
+            else:
+                _check(False, f"unknown op %{i}")
+            if typed:
+                _check(
+                    op.ty is not None and prod(op.shape) == dim(op.ty),
+                    "invalid typed shape",
+                )
+        _check(sorted(slots) == list(range(len(params))), "input coverage")
+        _check(all(uses[i] == 1 for i in range(result)), "single use")
         _check(
-            (op.tag == "Input" or op.slot == -1)
-            and (op.tag == "Basis" or op.index == -1)
-            and (op.tag == "ConstTensor" or op.buf == "")
-            and (op.tag == "Einsum" or op.spec == ""),
-            f"unexpected op metadata %{i}",
+            plan[result].shape == expected.shape
+            and (not typed or plan[result].ty == expected.ty),
+            "incompatible branch result",
         )
-        _check(
-            all(type(a) is int and a > 0 for a in op.shape) and prod(op.shape) <= _U64,
-            f"bad shape %{i}",
-        )
-        if op.tag == "Input":
-            _check(
-                not args
-                and type(op.slot) is int
-                and 0 <= op.slot < len(layout.inputs)
-                and op.shape == layout.inputs[op.slot].shape,
-                f"bad slot %{i}",
-            )
-            slots.append(op.slot)
-        elif op.tag == "Basis":
-            _check(
-                not args
-                and op.shape == (2,)
-                and type(op.index) is int
-                and op.index in (0, 1),
-                "bad Bool basis",
-            )
-        elif op.tag == "ConstTensor":
-            _check(
-                not args and op.buf in data and data[op.buf].shape == op.shape,
-                "unknown constant",
-            )
-            used_buffers.add(op.buf)
-        elif op.tag == "Reshape":
-            _check(len(args) == 1 and prod(args[0]) == prod(op.shape), "bad reshape")
-        elif op.tag == "Einsum":
-            _verify_spec(op.spec, args, op.shape)
-        elif op.tag == "Output":
-            _check(
-                i == len(layout.plan) - 1
-                and args == [layout.output.shape]
-                and op.shape == layout.output.shape,
-                "bad output",
-            )
-        else:
-            _check(False, f"unknown op %{i}")
-    _check(sorted(slots) == list(range(len(layout.inputs))), "input coverage")
+
+    scope(layout.plan, layout.inputs, len(layout.plan) - 1, layout.output, local=False)
     _check(used_buffers == set(data), "unused buffer")
-    _check(all(uses[i] == 1 for i in range(len(layout.plan) - 1)), "single use")
     _check(
         blake3(canonical(layout)).hexdigest() == layout.hash, "content hash mismatch"
     )
@@ -236,15 +350,24 @@ def verify_lir(layout: Layout) -> None:
 
 def show(layout: Layout) -> str:
     lines = [f"rumc ir {layout.version} {layout.hash}"]
-    for i, op in enumerate(layout.plan):
-        detail = {
-            "Input": str(op.slot),
-            "Basis": str(op.index),
-            "ConstTensor": op.buf,
-            "Einsum": op.spec,
-        }.get(op.tag, "")
-        refs = ", ".join(f"%{j}" for j in op.args)
-        lines.append(f"%{i} = {op.tag}({refs}) {detail} : {op.shape}")
+
+    def render(plan: tuple[Op, ...], indent: str) -> None:
+        for i, op in enumerate(plan):
+            detail = {
+                "Input": str(op.slot),
+                "Param": str(op.slot),
+                "Basis": str(op.index),
+                "ConstTensor": op.buf,
+                "Einsum": op.spec,
+            }.get(op.tag, "")
+            refs = ", ".join(f"%{j}" for j in op.args)
+            lines.append(f"{indent}%{i} = {op.tag}({refs}) {detail} : {op.shape}")
+            for label, graph in zip(("then", "else"), op.branches):
+                lines.append(f"{indent}  {label}:")
+                render(graph.plan, indent + "    ")
+                lines.append(f"{indent}    yield %{graph.result}")
+
+    render(layout.plan, "")
     return "\n".join(lines)
 
 
@@ -261,6 +384,31 @@ def make_layout(
         raise _fail("R0501", "spare dimensions unavailable", "Use slack=0.")
     if min(max_nat_support, max_plan_ops, max_dense_elems) < 0:
         raise ValueError("budgets must be nonnegative")
+    types = list(program.types)
+    visited: set[Type] = set()
+    while types:
+        t = types.pop()
+        if t in visited:
+            continue
+        visited.add(t)
+        if t.kind == "Vec":
+            from ._regions import lower
+
+            return lower(program, max_dense_elems, max_plan_ops)
+        if t.arg is not None and t.result is not None:
+            types.extend((t.arg, t.result))
+    todo = [program.root]
+    seen_nodes: set[int] = set()
+    while todo:
+        node = todo.pop()
+        if id(node) in seen_nodes:
+            continue
+        seen_nodes.add(id(node))
+        if node.kind == "If":
+            from ._regions import lower
+
+            return lower(program, max_dense_elems, max_plan_ops)
+        todo.extend(node.children)
     ops: list[Op] = []
     inputs: list[Slot] = []
     buffers: list[Buffer] = []

@@ -1,0 +1,11 @@
+--- a/python/rumc/_materialize.py
++++ b/python/rumc/_materialize.py
+@@ -91,7 +91,7 @@
+         elif op.tag == "Einsum":
+             result = torch.einsum(op.spec, *(values[i] for i in op.args))
+         elif op.tag == "IfRegion":
+-            selector = values[op.args[0]]
++            selector = values[op.args[0]].detach()
+             params = tuple(values[j] for j in op.args[1:])
+             yes, no = op.branches
+             then_value = execute(yes.plan, params, constants, anchor, batch, yes.result)

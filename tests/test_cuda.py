@@ -55,3 +55,45 @@ def test_cuda_frozen_transfer():
     expected = torch.tensor([1.0, 0.0], device="cuda", dtype=torch.float64)
     torch.testing.assert_close(moved(), expected, rtol=0, atol=0)
     moved.load_state_dict(moved.state_dict())
+
+
+GUARD = """def guard : Bool -> Bool -> Bool =
+  fun hazard: Bool. fun go: Bool.
+    if hazard then (if go then false else false) else go"""
+
+
+def _matrix(device, batch, dtype):
+    model = rumc.compile(GUARD, device=device, dtype=dtype)
+    h = torch.tensor([0.25, 0.75], device=device, dtype=dtype).expand(batch, 2)
+    x = torch.tensor([0.5, 0.5], device=device, dtype=dtype).expand(batch, 2)
+    expected = torch.tensor([0.375, 0.625], device=device, dtype=dtype).expand(batch, 2)
+    out = model(h, x)
+    assert out.dtype == dtype and out.device == h.device
+    assert torch.equal(out, expected) and torch.equal(model(h[0], x[0]), expected[0])
+
+
+@pytest.mark.parametrize("batch", [1, 3, 128])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16]
+)
+def test_cuda_guard_matrix(batch, dtype):
+    _matrix("cuda", batch, dtype)
+
+
+def test_cuda_guard_graph_capture_no_sync():
+    m = rumc.compile(GUARD, device="cuda")
+    xs = (
+        torch.tensor([[0.25, 0.75]], device="cuda"),
+        torch.tensor([[0.5, 0.5]], device="cuda"),
+    )
+    expected = m(*xs)
+    compiled = torch.compile(m, fullgraph=True)
+    exported = torch.export.export(m, xs).module()
+    compiled(*xs)
+    prev = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        ys = m(*xs), compiled(*xs), exported(*xs)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev)
+    assert all(torch.equal(y, expected) for y in ys)

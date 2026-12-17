@@ -1,0 +1,4 @@
+# expect: accept
+def guard : Bool -> Bool -> Bool =
+  fun hazard: Bool. fun go: Bool.
+    if hazard then (if go then false else false) else go

@@ -51,6 +51,7 @@ def _type(ty, syntax):
 
 
 def translate(node, syntax):
+    """Only consume checked strict TIR, never Vec, iter, extern or elaborated terms."""
     children = node.children
     match node.kind:
         case "Var" if not children and node.name is not None:
@@ -65,6 +66,18 @@ def translate(node, syntax):
             term = syntax.TmFun(
                 node.name, _type(node.ty.arg, syntax), translate(children[0], syntax)
             )
+        case "If" if len(children) == 3:
+            pred, yes, no = children
+            if (
+                pred.ty.kind != "Bool"
+                or yes.ty != no.ty
+                or yes.ty != node.ty
+                or yes.ctx != no.ctx
+                or not set(pred.ctx).isdisjoint(yes.ctx)
+                or set(node.ctx) != {*pred.ctx, *yes.ctx}
+            ):
+                raise ValueError("Expected a checked, strictly linear If")
+            term = syntax.TmIf(*(translate(child, syntax) for child in children))
         case "App" if len(children) == 2:
             term = syntax.TmApp(*(translate(child, syntax) for child in children))
         case _:

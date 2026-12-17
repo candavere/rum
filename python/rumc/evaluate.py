@@ -20,6 +20,11 @@ class VFalse:
 
 
 @dataclass(frozen=True, slots=True)
+class VVec:
+    data: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class VClosure:
     fn: Node
     captured: tuple[tuple[int, Value], ...]
@@ -28,20 +33,24 @@ class VClosure:
         return _run(*_enter(self, value))
 
 
-Value = VTrue | VFalse | VClosure
+Value = VTrue | VFalse | VVec | VClosure
 
 
 def _type(value: object) -> Type:
     if isinstance(value, (VTrue, VFalse)):
         return BOOL
+    if isinstance(value, VVec):
+        return Type("Vec", size=len(value.data))
     if isinstance(value, VClosure):
         return value.fn.ty
-    raise TypeError("use VTrue(), VFalse() or a function returned by evaluate")
+    raise TypeError(
+        "use VTrue(), VFalse(), VVec(data) or a function returned by evaluate"
+    )
 
 
 def _enter(fn: Value, value: Value) -> tuple[Node, dict[int, Value]]:
     if not isinstance(fn, VClosure):
-        raise TypeError("cannot apply a Boolean value")
+        raise TypeError("cannot apply a non-function value")
     if _type(value) != fn.fn.ty.arg:
         raise TypeError(f"expected {fn.fn.ty.arg}, found {_type(value)}")
     if fn.fn.binder is None:
@@ -52,13 +61,23 @@ def _enter(fn: Value, value: Value) -> tuple[Node, dict[int, Value]]:
 
 
 def _run(root: Node, bindings: dict[int, Value]) -> Value:
-    work: list[tuple[Node | None, dict[int, Value]]] = [(root, bindings)]
+    work: list[tuple[Node | None, dict[int, Value], bool]] = [(root, bindings, False)]
     values: list[Value] = []
     while work:
-        node, env = work.pop()
+        node, env, selecting = work.pop()
         if node is None:
             arg, fn = values.pop(), values.pop()
-            work.append(_enter(fn, arg))
+            body, scope = _enter(fn, arg)
+            work.append((body, scope, False))
+        elif selecting:
+            pred = values.pop()
+            if not isinstance(pred, (VTrue, VFalse)):
+                raise RumEvalError(f"non-Boolean condition at node {node.id}")
+            work.append(
+                (node.children[1 if isinstance(pred, VTrue) else 2], env, False)
+            )
+        elif node.kind == "If":
+            work.extend(((node, env, True), (node.children[0], env, False)))
         elif node.kind == "Var":
             if node.binder is None or node.binder not in env:
                 raise RumEvalError(f"unbound variable at node {node.id}")
@@ -71,7 +90,9 @@ def _run(root: Node, bindings: dict[int, Value]) -> Value:
             values.append(VClosure(node, tuple((k, env[k]) for k in node.ctx)))
         elif node.kind == "App":
             fn_node, arg_node = node.children
-            work.extend(((None, {}), (arg_node, env), (fn_node, env)))
+            work.extend(
+                ((None, {}, False), (arg_node, env, False), (fn_node, env, False))
+            )
         else:
             raise RumEvalError(f"unknown term at node {node.id}")
     return values[0]

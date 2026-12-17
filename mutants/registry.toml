@@ -60,3 +60,39 @@ killed_by = "tests/test_frontend.py::test_long_applications_without_recursion"
 target = "python/rumc/frontend.py"
 patch = "recursive-equality.patch"
 description = "Compare children through recursion instead of an explicit stack"
+
+
+[[mutant]]
+id = "merged-leftovers"
+killed_by = "tests/test_conditionals_frontend.py::test_merged_leftovers"
+target = "python/rumc/frontend.py"
+patch = "merged-leftovers.patch"
+description = "Charge only variables used in both branches"
+
+[[mutant]]
+id = "disjoint-branches"
+killed_by = "tests/test_conditionals_frontend.py::test_disjoint_contexts"
+target = "python/rumc/frontend.py"
+patch = "disjoint-branches.patch"
+description = "Accept disjoint branch contexts as a linear partition"
+
+[[mutant]]
+id = "if-swap"
+killed_by = "tests/test_regions.py::test_branch_order"
+target = "python/rumc/_materialize.py"
+patch = "if-swap.patch"
+description = "Swap then and else graphs"
+
+[[mutant]]
+id = "if-detach"
+killed_by = "tests/test_regions.py::test_soft_selector_jacobian"
+target = "python/rumc/_materialize.py"
+patch = "if-detach.patch"
+description = "Detach the conditional selector"
+
+[[mutant]]
+id = "if-precision"
+killed_by = "tests/test_regions.py::test_soft_selector_precision"
+target = "python/rumc/_materialize.py"
+patch = "if-precision.patch"
+description = "Downcast the conditional coefficients to float32"

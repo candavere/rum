@@ -75,11 +75,12 @@ def execute(
     constants: dict[str, Tensor],
     anchor: Tensor,
     batch: tuple[int, ...],
+    yield_ref: int | None = None,
 ) -> Tensor:
     """Run the finite linear fragment. No data-dependent host decisions."""
     values: list[Tensor] = []
     for op in ops:
-        if op.tag == "Input":
+        if op.tag in ("Input", "Param"):
             result = inputs[op.slot]
         elif op.tag == "Basis":
             indices = torch.arange(prod(op.shape), device=anchor.device)
@@ -89,6 +90,17 @@ def execute(
             result = constants[op.buf].expand(batch + op.shape)
         elif op.tag == "Einsum":
             result = torch.einsum(op.spec, *(values[i] for i in op.args))
+        elif op.tag == "IfRegion":
+            selector = values[op.args[0]]
+            params = tuple(values[j] for j in op.args[1:])
+            yes, no = op.branches
+            then_value = execute(yes.plan, params, constants, anchor, batch, yes.result)
+            else_value = execute(no.plan, params, constants, anchor, batch, no.result)
+            axes = batch + (1,) * len(op.shape)
+            result = (
+                selector[..., 0].reshape(axes) * then_value
+                + selector[..., 1].reshape(axes) * else_value
+            )
         elif op.tag == "Reshape":
             result = values[op.args[0]].reshape(batch + op.shape)
         elif op.tag == "Output":
@@ -97,4 +109,6 @@ def execute(
         else:
             raise ValueError(f"unknown tensor operation {op.tag}")
         values.append(result)
+    if yield_ref is not None:
+        return values[yield_ref]
     raise ValueError("layout has no output")
