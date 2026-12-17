@@ -117,7 +117,7 @@ def canonical(lay: Layout) -> bytes:
 
     def flat(op: Op) -> tuple[object, ...]:
         legacy = (op.tag, op.args, op.shape, op.slot, op.index, op.buf, op.spec)
-        if op.tag == "ContractCaptured":
+        if op.tag in ("ContractCaptured", "ContractFactors"):
             return (*legacy, str(op.ty), len(op.branches), op.rows, op.spine)
         if op.tag == "ContractStatic":
             return (*legacy, str(op.ty), len(op.branches), op.columns)
@@ -258,7 +258,10 @@ def verify_lir(layout: Layout) -> None:
                 and (op.tag == "Basis" or op.index == -1)
                 and (op.tag == "ContractStatic" or not op.columns)
                 and type(op.spine) is int
-                and (op.tag == "ContractCaptured" or (not op.rows and op.spine == 0))
+                and (
+                    op.tag in ("ContractCaptured", "ContractFactors")
+                    or (not op.rows and op.spine == 0)
+                )
                 and (op.tag == "ConstTensor" or op.buf == "")
                 and (op.tag == "Einsum" or op.spec == "")
                 and (op.tag == "IfRegion" or not op.branches),
@@ -303,6 +306,53 @@ def verify_lir(layout: Layout) -> None:
                     len(args) == 1 and prod(args[0]) == prod(op.shape), "bad reshape"
                 )
                 _check(not typed or op.ty == refs[0].ty, "reshape changes type")
+            elif op.tag == "ContractFactors":
+                fn = refs[0].ty if refs else None
+                _check(
+                    typed
+                    and fn is not None
+                    and fn.arg is not None
+                    and op.ty is not None
+                    and 1 <= op.spine
+                    and refs[0].shape == shape(fn)
+                    and op.shape == shape(op.ty)
+                    and len(set(op.args)) == len(op.args)
+                    and all(
+                        r.ty is not None and r.shape == shape(r.ty) for r in refs[1:]
+                    ),
+                    "invalid factored contraction",
+                )
+                assert fn is not None and fn.arg is not None
+                dimensions: list[int] = []
+                result_ty: Type | None = fn
+                for _ in range(op.spine):
+                    _check(
+                        result_ty is not None
+                        and result_ty.arg is not None
+                        and result_ty.result is not None,
+                        "invalid factored spine",
+                    )
+                    assert result_ty is not None and result_ty.arg is not None
+                    dimensions.append(dim(result_ty.arg))
+                    result_ty = result_ty.result
+                _check(result_ty == op.ty, "invalid factored contraction result")
+                widths = (
+                    dimensions[0],
+                    prod(dimensions[1:]),
+                    *(prod(r.shape) for r in refs[1:]),
+                )
+                _check(
+                    tuple(sorted(op.rows)) == op.rows
+                    and all(
+                        len(row) == len(widths)
+                        and all(
+                            type(j) is int and 0 <= j < d
+                            for j, d in zip(row, widths, strict=True)
+                        )
+                        for row in op.rows
+                    ),
+                    "invalid factored contraction axes",
+                )
             elif op.tag == "ContractCaptured":
                 fn = refs[0].ty if refs else None
                 _check(

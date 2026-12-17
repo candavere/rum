@@ -296,7 +296,7 @@ def test_nonidentity_internal_closure_factors_at_low_dense_budget():
     assert torch.equal(
         model(b, x), b[0] * (x[:, 0] + x[:, 3]) + b[1] * (x[:, 1] + x[:, 2])
     )
-    assert "ContractCaptured" in model.lir()
+    assert "ContractFactors" in model.lir()
 
 
 def test_deep_internal_closure_basis_evaluation():
@@ -330,7 +330,7 @@ def test_open_capture_below_dense_budget_and_gradients():
       if b then h (fun x:Bool. if c then x else (if x then false else true))
       else h (fun y:Bool. if y then c else c)"""
     model = rumc.compile(source, max_dense_elems=2, dtype=torch.float64)
-    assert "ContractCaptured" in model.lir() and "ConstTensor" not in model.lir()
+    assert "ContractFactors" in model.lir() and "ConstTensor" not in model.lir()
     b = torch.tensor([0.25, 0.75], dtype=torch.float64, requires_grad=True)
     h = torch.arange(8.0, dtype=torch.float64).reshape(2, 4).requires_grad_()
     c = torch.tensor([0.1, 0.8], dtype=torch.float64, requires_grad=True)
@@ -349,7 +349,7 @@ def test_fused_curried_application_avoids_function_intermediate():
       fun c:Bool. fun u:Bool. fun v:Bool.
       h (fun x:Bool. if c then x else (if x then false else true)) u v"""
     model = rumc.compile(src, max_dense_elems=2, dtype=torch.float64)
-    assert "ContractCaptured" in model.lir() and "ConstTensor" not in model.lir()
+    assert "ContractFactors" in model.lir() and "ConstTensor" not in model.lir()
     h = torch.arange(32.0, dtype=torch.float64).reshape(8, 4).requires_grad_()
     c, u, v = [
         torch.tensor(row, dtype=torch.float64, requires_grad=True)
@@ -362,3 +362,43 @@ def test_fused_curried_application_avoids_function_intermediate():
     torch.testing.assert_close(
         torch.compile(model, backend="eager", fullgraph=True)(h, c, u, v), want
     )
+
+
+def test_multiple_internal_closures_in_one_spine():
+    source = """def t: ((Bool -> Bool) -> (Bool -> Bool) -> Bool) -> Bool =
+      fun h:(Bool -> Bool) -> (Bool -> Bool) -> Bool.
+      h (fun x:Bool. if x then true else false) (fun y:Bool. if y then false else true)"""
+    for budget in (2, 4):
+        m = rumc.compile(source, max_dense_elems=budget, dtype=F64)
+        assert "ContractFactors" in m.lir()
+        h = torch.arange(32.0, dtype=F64).reshape(8, 4).requires_grad_()
+        expected = torch.einsum(
+            "ovi,i,v->o",
+            h.reshape(2, 4, 4),
+            h.new_tensor([1, 0, 0, 1]),
+            h.new_tensor([0, 1, 1, 0]),
+        )
+        assert torch.equal(m(h), expected)
+        assert torch.autograd.gradcheck(m, (h,))
+        assert torch.autograd.gradgradcheck(m, (h,))
+        assert torch.equal(
+            torch.compile(m, backend="eager", fullgraph=True)(h), expected
+        )
+
+
+def test_two_open_closures_use_distinct_captures():
+    src = """def t: ((Bool -> Bool) -> (Bool -> Bool) -> Bool) -> Bool -> Bool -> Bool =
+      fun h:(Bool -> Bool) -> (Bool -> Bool) -> Bool. fun c:Bool. fun d:Bool.
+      h (fun x:Bool. if c then x else (if x then false else true))
+        (fun y:Bool. if y then d else d)"""
+    m = rumc.compile(src, max_dense_elems=2, dtype=F64)
+    h = torch.arange(32.0, dtype=F64).reshape(8, 4).requires_grad_()
+    c = torch.tensor([0.2, 0.8], dtype=F64, requires_grad=True)
+    d = torch.tensor([0.7, 0.1], dtype=F64, requires_grad=True)
+    gold = torch.einsum(
+        "ovi,i,v->o", h.reshape(2, 4, 4), c[[0, 1, 1, 0]], d[[0, 0, 1, 1]]
+    )
+    torch.testing.assert_close(m(h, c, d), gold)
+    assert torch.autograd.gradcheck(m, (h, c, d))
+    with pytest.raises(rumc.RumError, match="R0405"):
+        rumc.compile(src, max_dense_elems=2, max_plan_ops=40)

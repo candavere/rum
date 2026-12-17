@@ -267,6 +267,71 @@ class _Scope:
             value = self.apply(value, env[k])
         return value
 
+    def factors(
+        self,
+        head: _Value,
+        terms: tuple[Node, ...],
+        env: dict[int, _Value],
+        pending: tuple[_Value, ...],
+    ) -> _Value:
+        """Contract a whole application spine against a boundary function."""
+        operands: list[_Value] = []
+        factors: list[list[tuple[int, tuple[int, ...]]]] = []
+        ty = head.ty
+        for node in terms:
+            assert ty.arg == node.ty and ty.result is not None
+            ty = ty.result
+            keys = _captures(node, env)
+            captures = tuple(env[k] for k in keys)
+            operands.extend(captures)
+            bounds = tuple(dim(v.ty) for v in captures)
+            self.budget.basis_step(prod(bounds))
+            entries: list[tuple[int, tuple[int, ...]]] = []
+            for coords in product(*(range(d) for d in bounds)):
+                columns = _coords(
+                    node,
+                    {k: (j,) for k, j in zip(keys, coords, strict=True)},
+                    self.budget,
+                )
+                self.budget.basis_step(len(columns))
+                entries.extend((column, coords) for column in columns)
+            factors.append(entries)
+        for value in pending:
+            assert ty.arg == value.ty and ty.result is not None
+            ty = ty.result
+            operands.append(value)
+            size = dim(value.ty)
+            self.budget.basis_step(size)
+            factors.append([(j, (j,)) for j in range(size)])
+        dimensions = tuple(dim(n.ty) for n in terms) + tuple(dim(v.ty) for v in pending)
+        self.budget.basis_step(
+            prod(len(f) for f in factors) * (len(factors) + len(operands) + 1)
+        )
+        rows: list[tuple[int, ...]] = []
+        for assignment in product(*factors):
+            offset = 0
+            stride = 1
+            for (j, _), width in zip(assignment[1:], dimensions[1:], strict=True):
+                offset += j * stride
+                stride *= width
+            rows.append(
+                (
+                    assignment[0][0],
+                    offset,
+                    *(j for _, indices in assignment for j in indices),
+                )
+            )
+        return self.emit(
+            Op(
+                "ContractFactors",
+                (head.ref, *(v.ref for v in operands)),
+                shape(ty),
+                ty=ty,
+                spine=len(factors),
+                rows=tuple(sorted(rows)),
+            )
+        )
+
     def expr(
         self, n: Node, env: dict[int, _Value], pending: tuple[_Value, ...] = ()
     ) -> Generator[_LowerTask, _Value, _Value]:
@@ -285,6 +350,18 @@ class _Scope:
             for pv in pending:
                 assert out_ty.arg == pv.ty and out_ty.result is not None
                 out_ty = out_ty.result
+            terms = [arg]
+            head = fn
+            while head.kind == "App" and _key(head) not in env:
+                head, item = head.children
+                terms.append(item)
+            if (
+                out_ty.kind != "Fun"
+                and (head.kind == "Var" or _key(head) in env)
+                and any(t.ty.kind == "Fun" and t.kind != "Var" for t in terms)
+            ):
+                boundary = yield (self, head, env, ())
+                return self.factors(boundary, tuple(reversed(terms)), env, pending)
             if arg.ty.kind == "Fun" and arg.kind != "Var" and out_ty.kind != "Fun":
                 fn_value = yield (self, fn, env, ())
                 keys = _captures(arg, env)

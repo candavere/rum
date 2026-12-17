@@ -122,6 +122,33 @@ def execute(
             result = result.expand(batch + op.shape)
         elif op.tag == "ConstTensor":
             result = constants[op.buf].expand(batch + op.shape)
+        elif op.tag == "ContractFactors":
+            matrix = values[op.args[0]]
+            coefficients = tuple(
+                values[i].flatten(start_dim=len(batch)) for i in op.args[1:]
+            )
+            out_size = prod(op.shape)
+            partial = (
+                matrix[..., :0, :0]
+                .sum(dim=(-2, -1))
+                .unsqueeze(-1)
+                .expand(batch + (out_size,))
+            )
+            if op.rows:
+                stride = matrix.shape[-2] // max(out_size, 1)
+                for column, offset, *row in op.rows:
+                    term = (
+                        matrix[..., offset::stride, column]
+                        if out_size
+                        else matrix[..., :0, column]
+                    )
+                    for axis, factor in zip(row, coefficients, strict=True):
+                        term = term * factor[..., axis].unsqueeze(-1)
+                    partial = partial + term
+            else:
+                for factor in coefficients:
+                    partial = partial * factor[..., :0].sum(-1, keepdim=True)
+            result = partial.reshape(batch + op.shape)
         elif op.tag == "ContractCaptured":
             matrix = values[op.args[0]]
             captures = tuple(
