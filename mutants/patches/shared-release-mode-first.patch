@@ -1,0 +1,14 @@
+--- a/python/rumc/module.py
++++ b/python/rumc/module.py
+@@ -188,5 +188,4 @@
+             if generator is not None and rng is not None:
+                 rng_state = rng.get_state()
+-        self._store.replace_binding(self, frozenset())
+         if generator is not None and rng_state is not None:
+             generator.set_state(rng_state)
+@@ -194,4 +193,5 @@
+         self._parameters = parameters
+         self._mode = mode
++        self._store.replace_binding(self, frozenset())
+ 
+     @property

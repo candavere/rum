@@ -1,0 +1,59 @@
+name: Linker model
+
+'on':
+  push:
+    paths:
+      - '.github/workflows/linker-model.yml'
+      - 'python/rumc/**'
+      - 'tla/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'mutants/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'justfile'
+  pull_request:
+    paths:
+      - '.github/workflows/linker-model.yml'
+      - 'python/rumc/**'
+      - 'tla/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'mutants/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'justfile'
+
+permissions:
+  contents: read
+
+jobs:
+  linker-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Provision and verify TLC
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/linker-model"
+          mkdir -m 700 "$dir"
+          jar="$dir/tla2tools.jar"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 30 --max-time 120 \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar \
+            --output "$jar"
+          printf '%s  %s\n' 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88 "$jar" | sha256sum --check -
+      - name: Check the model and all formal mutants offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/linker-model"
+          java="${JAVA_HOME_21_X64:?Java 21 is required}/bin/java"
+          sudo -n unshare --net --setgid="$(id -g)" --setuid="$(id -u)" -- \
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" \
+            /usr/bin/python3 -B tools/run_tlc.py --java "$java" \
+            --jar "$dir/tla2tools.jar" --out "$dir/checks"

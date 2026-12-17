@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from typing import Literal, cast
+from inspect import getattr_static
+from typing import Any, Literal, cast
 
 import torch
 from torch import Tensor, nn
@@ -210,6 +211,109 @@ class LinkedModule(nn.Module):
         """
         self.compiled.set_mode(mode, generator=generator)
 
+    def _preflight_holes(
+        self,
+        state_dict: Mapping[str, Any],
+        prefix: str,
+        *,
+        strict: bool,
+        copy_check: bool = False,
+    ) -> None:
+        # PyTorch normally copies the compiled child before validating its
+        # siblings. Preflight ordinary hole tensors without invoking hooks
+        # or custom loaders early (their behavior remains PyTorch's).
+        if getattr_static(self, "_load_state_dict_pre_hooks") or getattr_static(
+            self, "_load_state_dict_post_hooks"
+        ):
+            return
+        expected: set[str] = set()
+        ordinary = True
+        opaque: list[str] = []
+        with torch.no_grad():
+            named = self.holes.named_modules(remove_duplicate=False)  # pyright: ignore[reportUnknownVariableType]
+            for path, mod in cast(Iterable[tuple[str, nn.Module]], named):
+                if any(not p or path.startswith(p + ".") for p in opaque):
+                    continue
+                if (
+                    getattr_static(mod, "_load_from_state_dict")
+                    is not getattr_static(nn.Module, "_load_from_state_dict")
+                    or type(mod).set_extra_state is not nn.Module.set_extra_state
+                    or getattr_static(mod, "_load_state_dict_pre_hooks")
+                    or getattr_static(mod, "_load_state_dict_post_hooks")
+                ):
+                    ordinary = False
+                    opaque.append(path)
+                    continue
+                stem = prefix + "holes." + (path + "." if path else "")
+                tensors: dict[str, Tensor | None] = dict(mod._parameters)  # pyright: ignore[reportPrivateUsage]
+                tensors.update(
+                    (name, value)
+                    for name, value in mod._buffers.items()  # pyright: ignore[reportPrivateUsage]
+                    if name not in mod._non_persistent_buffers_set  # pyright: ignore[reportPrivateUsage]
+                )
+                for name, current in tensors.items():
+                    if current is None:
+                        continue
+                    key = stem + name
+                    expected.add(key)
+                    if key not in state_dict:
+                        continue
+                    incoming = state_dict[key]
+                    if not isinstance(incoming, Tensor):
+                        raise RuntimeError(f"Expected tensor for {key}")  # noqa: TRY004
+                    if current.ndim == 0 and incoming.ndim == 1 and incoming.numel():
+                        incoming = incoming[0]
+                    if current.shape != incoming.shape:
+                        raise RuntimeError(
+                            f"size mismatch for {key}: {incoming.shape} vs {current.shape}"
+                        )
+                    if (
+                        current.layout != torch.strided
+                        or incoming.layout != torch.strided
+                    ):
+                        ordinary = False
+                    elif copy_check and not current.is_meta:
+                        torch.empty_like(current).copy_(incoming)
+            if strict and ordinary:
+                actual = {k for k in state_dict if k.startswith(prefix + "holes.")}
+                if actual != expected:
+                    raise RuntimeError(
+                        f"hole state keys differ: {sorted(actual ^ expected)}"
+                    )
+
+    def load_state_dict(
+        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
+    ) -> Any:
+        if strict:
+            self._preflight_holes(state_dict, "", strict=True)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        self._preflight_holes(
+            state_dict,
+            prefix,
+            strict=False,
+            copy_check=not local_metadata.get("assign_to_params_buffers", False),
+        )
+        super()._load_from_state_dict(  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType]
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
     def forward(self, *args: Tensor) -> Tensor:
         bindings = tuple(
             Binding(
@@ -240,7 +344,7 @@ def link(
     Programs with holes, including inside iteration, go beyond the papers'
     theorems. Determinism applies in eval mode only. Source programs default
     to frozen CPU float32. Linking an existing plan preserves its settings
-    and gives each link a separate copy of its compiled weights.
+    and shares frozen buffers; trainable parameters remain private.
     """
     if isinstance(program, CompiledModule):
         if store is not None or (
@@ -267,4 +371,5 @@ def link(
             store=store,
             generator=generator,
         )
+    compiled._share_frozen()  # pyright: ignore[reportPrivateUsage]
     return LinkedModule(compiled, holes, bool_outputs=bool_outputs)

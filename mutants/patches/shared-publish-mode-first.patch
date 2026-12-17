@@ -1,0 +1,12 @@
+--- a/python/rumc/module.py
++++ b/python/rumc/module.py
+@@ -156,8 +156,8 @@
+                     parameters.pop(name)
+                     buffers[name] = plan.constants[name]
+-                publish(self)
+                 self._buffers = buffers
+                 self._parameters = parameters
+                 self._mode = mode
++                publish(self)
+             return
+         rng_state = None

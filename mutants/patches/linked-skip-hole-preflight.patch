@@ -1,0 +1,14 @@
+--- a/python/rumc/linker.py
++++ b/python/rumc/linker.py
+@@ -297,10 +297,5 @@
+         error_msgs: list[str],
+     ) -> None:
+-        self._preflight_holes(
+-            state_dict,
+-            prefix,
+-            strict=False,
+-            copy_check=not local_metadata.get("assign_to_params_buffers", False),
+-        )
++        pass
+         super()._load_from_state_dict(  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType]
+             state_dict,

@@ -97,3 +97,8 @@ just check-cpu
 For CUDA checks, install the CUDA dependencies with `--extra cu128` instead of
 `--extra cpu`, then run `just check` on a system with a working CUDA device.
 The CUDA tests fail if the device is unavailable.
+
+
+The CUDA check also requires Java 21 and the local TLC 1.7.4 JAR.
+Set `RUM_TLC_JAR` to its path. The CPU check also runs TLC when the JAR is
+configured. See [shared buffers](docs/shared-buffers.md).

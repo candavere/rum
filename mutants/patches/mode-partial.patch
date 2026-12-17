@@ -1,11 +1,11 @@
 --- a/python/rumc/module.py
 +++ b/python/rumc/module.py
-@@ -122,7 +122,7 @@
+@@ -142,7 +142,7 @@
          # Commit only after all allocations, conversions, and registrations
          # have succeeded. Leave caller-owned RNG state unchanged on failure.
          buffers = self._buffers.copy()
 -        parameters = self._parameters.copy()
 +        parameters = self._parameters
-         if mode in ("frozen", "trainable"):
-             plan = materialize(
-                 self._layout,
+         if mode == "frozen":
+             with self._store.reserve() as (reserve, publish):
+                 plan = materialize(

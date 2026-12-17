@@ -289,3 +289,9 @@ def test_cuda_linked_capture_no_sync(kind, request):
             torch.cuda.set_sync_debug_mode(previous)
         for output in actual:
             torch.testing.assert_close(output, expected)
+
+
+def test_linker_state_cuda():
+    from test_linker_state import run_linker_state
+
+    run_linker_state("cuda")

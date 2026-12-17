@@ -1,0 +1,10 @@
+--- a/python/rumc/_store.py
++++ b/python/rumc/_store.py
+@@ -29,5 +29,6 @@
+                 self._holders[owner] = keys
+             else:
+-                self._holders.pop(owner, None)
++                for key in self._holders.pop(owner, frozenset()):
++                    self._cache.pop(key, None)
+ 
+     def replace_binding(self, owner: object, keys: frozenset[BufferKey]) -> None:

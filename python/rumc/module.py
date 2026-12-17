@@ -11,7 +11,7 @@ import torch
 from torch import Tensor, nn
 
 from ._materialize import Binding, Device, execute, materialize, validate_pair
-from ._store import BufferStore
+from ._store import DEFAULT_STORE, BufferKey, BufferStore
 from .errors import (
     CertificateError,
     RumDeviceError,
@@ -77,11 +77,12 @@ class CompiledModule(nn.Module):
             max_plan_ops=max_plan_ops,
             slack=slack,
         )
+        self._store = DEFAULT_STORE if store is None else store
         plan = materialize(
             self._layout,
             device=device,
             dtype=dtype,
-            store=BufferStore() if store is None else store,
+            store=self._store,
         )
         self._ops = plan.ops
         self._signature = Signature(self._layout.inputs, self._layout.output)
@@ -93,7 +94,26 @@ class CompiledModule(nn.Module):
             self.register_buffer(name, tensor, persistent=True)
 
         self._mode = "frozen"
+        self._store.bind(self, self._buffer_keys())
         self.set_mode(mode, generator=generator)
+
+    def _buffer_keys(self) -> frozenset[BufferKey]:
+        return frozenset(
+            (self._layout.hash, name, self._target.device, self._target.dtype)
+            for name in self._names
+        )
+
+    def _share_frozen(self) -> None:
+        """Rebind a frozen link copy to the compiled cache."""
+        if self._mode == "frozen":
+            plan = materialize(
+                self._layout,
+                device=self._target.device,
+                dtype=self._target.dtype,
+                store=self._store,
+            )
+            self._buffers = self._buffers | plan.constants
+            self._store.bind(self, self._buffer_keys())
 
     @property
     def mode(self) -> Mode:
@@ -123,22 +143,34 @@ class CompiledModule(nn.Module):
         # have succeeded. Leave caller-owned RNG state unchanged on failure.
         buffers = self._buffers.copy()
         parameters = self._parameters.copy()
-        if mode in ("frozen", "trainable"):
+        if mode == "frozen":
+            with self._store.reserve() as (reserve, publish):
+                plan = materialize(
+                    self._layout,
+                    device=self._target.device,
+                    dtype=self._target.dtype,
+                    store=self._store,
+                    reserve=reserve,
+                )
+                for name in self._names:
+                    parameters.pop(name)
+                    buffers[name] = plan.constants[name]
+                publish(self)
+                self._buffers = buffers
+                self._parameters = parameters
+                self._mode = mode
+            return
+        rng_state = None
+        if mode == "trainable":
             plan = materialize(
                 self._layout,
                 device=self._target.device,
                 dtype=self._target.dtype,
-                store=BufferStore(),
+                store=self._store,
             )
             for name in self._names:
-                if mode == "frozen":
-                    parameters.pop(name)
-                    buffers[name] = plan.constants[name]
-                else:
-                    buffers.pop(name, None)
-                    parameters[name] = nn.Parameter(
-                        plan.constants[name].detach().clone()
-                    )
+                buffers.pop(name, None)
+                parameters[name] = nn.Parameter(plan.constants[name].detach().clone())
         else:
             rng = generator.clone_state() if generator is not None else None
             for name in self._names:
@@ -154,7 +186,10 @@ class CompiledModule(nn.Module):
                 buffers.pop(name, None)
                 parameters[name] = nn.Parameter(value)
             if generator is not None and rng is not None:
-                generator.set_state(rng.get_state())
+                rng_state = rng.get_state()
+        self._store.replace_binding(self, frozenset())
+        if generator is not None and rng_state is not None:
+            generator.set_state(rng_state)
         self._buffers = buffers
         self._parameters = parameters
         self._mode = mode
@@ -241,9 +276,12 @@ class CompiledModule(nn.Module):
         # Frozen buffers may also be referenced by another module.
         # Build replacements before swapping so a failed allocation is harmless.
         updated = {name: fn(getattr(self, name)) for name in self._names}
+        unshared = any(new is not getattr(self, name) for name, new in updated.items())
         self._target = probe
         for name, new in updated.items():
             setattr(self, name, new)
+        if unshared:
+            self._store.bind(self, frozenset())
         return self
 
     def _save_to_state_dict(

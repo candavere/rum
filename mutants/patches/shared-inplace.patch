@@ -1,0 +1,11 @@
+--- a/python/rumc/module.py
++++ b/python/rumc/module.py
+@@ -169,7 +169,7 @@
+             )
+             for name in self._names:
+                 buffers.pop(name, None)
+-                parameters[name] = nn.Parameter(plan.constants[name].detach().clone())
++                parameters[name] = nn.Parameter(plan.constants[name].detach())
+         else:
+             rng = generator.clone_state() if generator is not None else None
+             for name in self._names:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from math import prod
 from typing import NamedTuple
@@ -9,7 +10,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor, nn
 
-from ._store import BufferStore
+from ._store import BufferKey, BufferStore
 from .errors import RumDeviceError, RumLinkError, RumShapeError
 from .lir import Buffer, Layout, Op
 
@@ -128,12 +129,15 @@ def materialize(
     device: Device,
     dtype: torch.dtype,
     store: BufferStore,
+    reserve: Callable[[BufferKey], None] | None = None,
 ) -> Plan:
     anchor = target(device, dtype)
     constants: dict[str, Tensor] = {}
     for buf in layout.buffers:
         key = (layout.hash, buf.name, anchor.device, dtype)
         constants[buf.name] = store.acquire(key, lambda b=buf: _constant(b, anchor))
+        if reserve is not None:
+            reserve(key)
     return Plan(_schedule(layout.plan), constants, anchor)
 
 

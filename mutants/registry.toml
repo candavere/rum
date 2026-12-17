@@ -229,3 +229,66 @@ killed_by = "tests/test_link_runtime.py::test_nested_state_update_rejected_witho
 target = "python/rumc/linker.py"
 patch = "hole-container-state.patch"
 description = "Ignore state stored in Python containers"
+
+[[mutant]]
+id = "shared-inplace"
+killed_by = "tests/test_linker_state.py::test_private_edit_and_load_leave_frozen_peer_unchanged"
+target = "python/rumc/module.py"
+patch = "shared-inplace.patch"
+description = "Share a compiled tensor with a trainable parameter"
+
+[[mutant]]
+id = "shared-load-write"
+killed_by = "tests/test_linker_state.py::test_private_edit_and_load_leave_frozen_peer_unchanged"
+target = "python/rumc/module.py"
+patch = "shared-load-write.patch"
+description = "Write saved values through frozen shared storage"
+
+[[mutant]]
+id = "shared-half-switch"
+killed_by = "tests/test_linker_state.py::test_refreeze_reservation_rollback"
+target = "python/rumc/module.py"
+patch = "shared-half-switch.patch"
+description = "Publish the frozen mode before all acquisitions succeed"
+
+[[mutant]]
+id = "shared-early-free"
+killed_by = "tests/test_linker_state.py::test_new_link_after_release_reuses_live_peer_buffers"
+target = "python/rumc/_store.py"
+patch = "shared-early-free.patch"
+description = "Evict a buffer after one holder leaves"
+
+[[mutant]]
+id = "shared-load-compiled"
+killed_by = "tests/test_linker_state.py::test_private_edit_and_load_leave_frozen_peer_unchanged"
+target = "python/rumc/module.py"
+patch = "shared-load-compiled.patch"
+description = "Restore compiled values instead of saved private values"
+
+[[mutant]]
+id = "shared-publish-mode-first"
+killed_by = "tests/test_linker_state.py::test_refreeze_publication_failure_restores_parameters_and_holders[False]"
+target = "python/rumc/module.py"
+patch = "shared-publish-mode-first.patch"
+description = "Publish the module before the store binding"
+
+[[mutant]]
+id = "shared-leak-failed-binding"
+killed_by = "tests/test_linker_state.py::test_refreeze_publication_failure_restores_parameters_and_holders[True]"
+target = "python/rumc/_store.py"
+patch = "shared-leak-failed-binding.patch"
+description = "Retain the failed holder binding"
+
+[[mutant]]
+id = "linked-skip-hole-preflight"
+killed_by = "tests/test_linker_state.py::test_bad_linked_hole_load_does_not_change_compiled_state[True]"
+target = "python/rumc/linker.py"
+patch = "linked-skip-hole-preflight.patch"
+description = "Skip ordinary holes preflight before compiled state load"
+
+[[mutant]]
+id = "shared-release-mode-first"
+killed_by = "tests/test_linker_state.py::test_private_switch_release_failure_preserves_frozen_state"
+target = "python/rumc/module.py"
+patch = "shared-release-mode-first.patch"
+description = "Publish private state and advance RNG before releasing shared ownership"
