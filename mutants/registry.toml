@@ -1,0 +1,55 @@
+[[mutant]]
+id = "shadow"
+killed_by = "tests/test_oracles.py::test_shadow"
+target = "python/rumc/frontend.py"
+patch = "shadow.patch"
+description = "Permit a binder to shadow an enclosing name"
+
+[[mutant]]
+id = "unused"
+killed_by = "tests/test_oracles.py::test_unused"
+target = "python/rumc/frontend.py"
+patch = "unused.patch"
+description = "Allow a parameter to be unused"
+
+[[mutant]]
+id = "duplicate"
+killed_by = "tests/test_oracles.py::test_duplicate"
+target = "python/rumc/frontend.py"
+patch = "duplicate.patch"
+description = "Ignore duplicate use by identical sibling references"
+
+[[mutant]]
+id = "overlap"
+killed_by = "tests/test_oracles.py::test_overlap"
+target = "python/rumc/frontend.py"
+patch = "overlap.patch"
+description = "Do not check overlapping application contexts"
+
+[[mutant]]
+id = "bases"
+killed_by = "tests/test_oracles.py::test_basis_agreement"
+target = "python/rumc/lir.py"
+patch = "bases.patch"
+description = "Swap true and false coordinates"
+
+[[mutant]]
+id = "batch"
+killed_by = "tests/test_oracles.py::test_batch_agreement"
+target = "python/rumc/_materialize.py"
+patch = "batch.patch"
+description = "Use a fixed batch of four"
+
+[[mutant]]
+id = "bias"
+killed_by = "tests/test_oracles.py::test_linearity_zero"
+target = "python/rumc/_materialize.py"
+patch = "bias.patch"
+description = "Introduce a nonzero offset in a linear map"
+
+[[mutant]]
+id = "precision"
+killed_by = "tests/test_oracles.py::test_gradient_precision"
+target = "python/rumc/_materialize.py"
+patch = "precision.patch"
+description = "Downcast the output to float32"

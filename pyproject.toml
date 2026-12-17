@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools==78.1.0", "wheel==0.48.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rumc"
+version = "0.1.0.dev0"
+description = "Compile typed linear Boolean functions to differentiable PyTorch modules"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["torch==2.10.*", "blake3==1.0.12"]
+
+[project.scripts]
+rumc = "rumc.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["rumc"]
+namespaces = false
+
+[tool.setuptools.package-data]
+rumc = ["py.typed"]
+
+[dependency-groups]
+dev = ["ruff", "pyright", "setuptools==78.1.0", "wheel==0.48.0"]
+test = ["pytest", "hypothesis", "numpy==2.4.6; python_version >= '3.12'", "numpy>=1.26; python_version < '3.12'"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers -p no:cacheprovider"
+testpaths = ["tests"]
+markers = ["cuda: CUDA device tests"]
+
+[tool.pyright]
+typeCheckingMode = "strict"
+include = ["python/rumc"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+extend-select = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"pytest.skip".msg = "Run every applicable check."
+"pytest.mark.skip".msg = "Run every applicable check."
+"pytest.mark.skipif".msg = "Run every applicable check."
+"pytest.mark.xfail".msg = "Run every applicable check."
+
+[project.optional-dependencies]
+cpu = ["torch==2.10.*"]
+cu128 = ["torch==2.10.*"]
+
+[tool.uv]
+conflicts = [[{ extra = "cpu" }, { extra = "cu128" }]]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu128", extra = "cu128" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

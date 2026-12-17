@@ -1,0 +1,1 @@
+def identity : Bool -> Bool = fun x: Bool. x

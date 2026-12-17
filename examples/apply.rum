@@ -1,0 +1,2 @@
+def apply : (Bool -> Bool) -> Bool -> Bool =
+  fun f: Bool -> Bool. fun x: Bool. f x

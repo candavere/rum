@@ -1,0 +1,16 @@
+--- a/python/rumc/frontend.py
++++ b/python/rumc/frontend.py
+@@ -367,11 +367,11 @@
+         site = expr.name_span or expr.span
+         if exiting:
+             order.append(
+-                (expr, scope.pop(name) if expr.kind == "Fun" else scope.get(name))
++                (expr, scope.get(name) if expr.kind == "Fun" else scope.get(name))
+             )
+             continue
+         if expr.kind == "Fun":
+-            if name in scope:
++            if False:
+                 raise Diagnostic(
+                     "R0102",
+                     f"shadowed binder {name}",

@@ -1,0 +1,19 @@
+--- a/python/rumc/frontend.py
++++ b/python/rumc/frontend.py
+@@ -422,14 +422,14 @@
+             uses[binding.id] = expr.name_span or expr.span
+         elif expr.kind == "Fun" and binding:
+             body, uses = built.pop()
+-            if binding.id not in uses:
++            if False:
+                 raise Diagnostic(
+                     "R0202",
+                     f"unused variable {expr.name}",
+                     binding.span,
+                     f"Use {expr.name} exactly once in the body, or remove the binder.",
+                 )
+-            del uses[binding.id]
++            uses.pop(binding.id, None)
+             ty = Type("Fun", binding.ty, body.ty)
+             children = (body,)
+         elif expr.kind == "App":
