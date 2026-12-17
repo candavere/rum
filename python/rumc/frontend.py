@@ -54,8 +54,12 @@ class Type:
         elif self.kind == "Fun":
             if not isinstance(self.arg, Type) or not isinstance(self.result, Type):
                 raise ValueError("Fun needs a domain and a codomain")
-        elif self.kind != "Bool" or self.arg is not None or self.result is not None:
-            raise ValueError("expected Bool, Vec or Fun")
+        elif (
+            self.kind not in ("Bool", "Nat")
+            or self.arg is not None
+            or self.result is not None
+        ):
+            raise ValueError("expected Bool, Nat, Vec or Fun")
         object.__setattr__(
             self, "_hash", hash((self.kind, self.arg, self.result, self.size))
         )
@@ -95,11 +99,12 @@ class Type:
                 else:
                     work.append(item.arg)
             else:
-                out.append("Bool" if item.size is None else f"Vec[{item.size}]")
+                out.append(item.kind if item.size is None else f"Vec[{item.size}]")
         return "".join(out)
 
 
 BOOL = Type("Bool")
+NAT = Type("Nat")
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,7 +272,10 @@ class _Parser:
                 self.take("(")
                 groups.append([])
                 continue
-            if self.token.value == "Vec":
+            if self.token.value == "Nat":
+                self.take("Nat")
+                groups[-1].append(NAT)
+            elif self.token.value == "Vec":
                 self.take("Vec")
                 self.take("[")
                 numeral = self.token.value
@@ -312,7 +320,40 @@ class _Parser:
                         ("term", 0, None, None),
                     )
                 )
-            elif action in ("then", "else"):
+            elif action == "term" and word == "iter":
+                self.take("iter")
+                tasks.extend(
+                    (
+                        ("step", token.span.start, None, None),
+                        ("term", 0, None, None),
+                        ("=>", 0, None, None),
+                        ("zero", 0, None, None),
+                        ("{", 0, None, None),
+                        ("term", 0, None, None),
+                    )
+                )
+            elif action == "step":
+                self.take(";")
+                self.take("succ")
+                name = self.take("identifier")
+                self.take("=>")
+                tasks.extend((("iterate", start, name, None), ("term", 0, None, None)))
+            elif action == "iterate" and binder:
+                self.take("}")
+                step, base, count = values.pop(), values.pop(), values.pop()
+                values.append(
+                    Expr(
+                        "Iter",
+                        self.span(start),
+                        binder.value,
+                        None,
+                        (count, base, step),
+                        binder.span,
+                    )
+                )
+            elif action == "shift":
+                values.append(Expr("Succ", self.span(start), children=(values.pop(),)))
+            elif action in ("then", "else", "{", "zero", "=>"):
                 self.take(action)
             elif action == "conditional":
                 no, yes, pred = values.pop(), values.pop(), values.pop()
@@ -345,7 +386,11 @@ class _Parser:
                 arg, fn = values.pop(), values.pop()
                 values.append(Expr("App", self.span(start), children=(fn, arg)))
             elif action == "more":
-                if _identifier(word) or word in ("(", "true", "false"):
+                if (
+                    _identifier(word)
+                    or word.isdecimal()
+                    or word in ("(", "true", "false", "zero", "succ")
+                ):
                     tasks.extend(
                         (
                             ("more", start, None, None),
@@ -364,7 +409,18 @@ class _Parser:
                             ("term", 0, None, None),
                         )
                     )
-                elif word in ("true", "false"):
+                elif word == "succ":
+                    self.take(word)
+                    tasks.extend(
+                        (
+                            ("shift", token.span.start, None, None),
+                            ("arg", 0, None, None),
+                        )
+                    )
+                elif word.isdecimal():
+                    self.take(word)
+                    values.append(Expr("Numeral", token.span, word.lstrip("0") or "0"))
+                elif word in ("true", "false", "zero"):
                     self.take(word)
                     values.append(Expr(word.title(), token.span))
                 elif _identifier(word):
@@ -372,7 +428,7 @@ class _Parser:
                     values.append(Expr("Var", token.span, word, name_span=token.span))
                 else:
                     raise self.expected(
-                        "a Boolean literal, variable, function or grouped expression"
+                        "a literal, successor, variable, function or grouped expression"
                     )
         return values[0]
 
@@ -403,6 +459,21 @@ def pretty(program: Program | TypedProgram) -> str:
             arg = term.param if isinstance(term, Expr) else term.ty.arg
             out.append(f"fun {term.name}: {arg}. ")
             stack.append(term.children[0])
+        elif term.kind == "Succ":
+            stack.extend((")", term.children[0], "succ ("))
+        elif term.kind == "Iter":
+            count, base, step = term.children
+            stack.extend(
+                (
+                    " }",
+                    step,
+                    f" ; succ {term.name} => ",
+                    base,
+                    " { zero => ",
+                    count,
+                    "iter ",
+                )
+            )
         elif term.kind == "If":
             pred, yes, no = term.children
             stack.extend((no, " else ", yes, " then ", pred, "if "))
@@ -417,7 +488,7 @@ def pretty(program: Program | TypedProgram) -> str:
 @dataclass(frozen=True, slots=True)
 class _Binding:
     id: int
-    ty: Type
+    ty: Type | None
     span: Span
 
 
@@ -425,18 +496,28 @@ def _resolve(root: Expr) -> list[tuple[Expr, _Binding | None]]:
     """Resolve lexical references first; return a postorder stream for typing."""
     scope: dict[str, _Binding] = {}
     order: list[tuple[Expr, _Binding | None]] = []
-    stack = [(root, False)]
+    stack = [(root, "enter")]
     fresh = 0
     while stack:
-        expr, exiting = stack.pop()
+        expr, action = stack.pop()
         name = expr.name or ""
         site = expr.name_span or expr.span
-        if exiting:
+        if action == "exit":
             order.append(
-                (expr, scope.pop(name) if expr.kind == "Fun" else scope.get(name))
+                (
+                    expr,
+                    scope.pop(name)
+                    if expr.kind in ("Fun", "Iter")
+                    else scope.get(name),
+                )
             )
             continue
-        if expr.kind == "Fun":
+        if expr.kind == "Iter" and action == "enter":
+            # The step binder is not in scope in the count or the base.
+            count, base, _ = expr.children
+            stack.extend(((expr, "bind_step"), (base, "enter"), (count, "enter")))
+            continue
+        if expr.kind in ("Fun", "Iter"):
             if name in scope:
                 raise Diagnostic(
                     "R0102",
@@ -445,12 +526,17 @@ def _resolve(root: Expr) -> list[tuple[Expr, _Binding | None]]:
                     "Rename the inner binder and its uses.",
                     related=(scope[name].span,),
                 )
-            if expr.param is None:
+            if expr.kind == "Fun" and expr.param is None:
                 raise Diagnostic(
                     "R0002", "missing parameter type", site, "Add a type annotation."
                 )
             scope[name] = _Binding(fresh, expr.param, site)
             fresh += 1
+            if expr.kind == "Iter":
+                # Visit the step *after* the checker has inferred the base type.
+                order.append((Expr("_Step", site, name), scope[name]))
+                stack.extend(((expr, "exit"), (expr.children[2], "enter")))
+                continue
         elif expr.kind == "Var" and name not in scope:
             raise Diagnostic(
                 "R0101",
@@ -458,8 +544,8 @@ def _resolve(root: Expr) -> list[tuple[Expr, _Binding | None]]:
                 site,
                 "Use the name of an enclosing parameter.",
             )
-        stack.append((expr, True))
-        stack.extend((child, False) for child in reversed(expr.children))
+        stack.append((expr, "exit"))
+        stack.extend((child, "enter") for child in reversed(expr.children))
     return order
 
 
@@ -479,13 +565,75 @@ def check(program: Program | str) -> TypedProgram:
     contexts: dict[tuple[int, ...], tuple[int, ...]] = {}
     built: list[tuple[Node, dict[int, Span]]] = []
     names: dict[int, str] = {}
+    step_types: dict[int, Type] = {}
     for index, (expr, binding) in enumerate(_resolve(p.root)):
         uses: dict[int, Span] = {}
         children: tuple[Node, ...] = ()
         if expr.kind in ("True", "False"):
             ty = BOOL
+        elif expr.kind in ("Zero", "Numeral"):
+            ty = NAT
+        elif expr.kind == "Succ":
+            operand, uses = built.pop()
+            if operand.ty != NAT:
+                raise _mismatch(NAT, operand.ty, operand.span, expr.span)
+            children = (operand,)
+            ty = NAT
+        elif expr.kind == "_Step" and binding:
+            count = built[-2][0]
+            if count.ty != NAT:
+                raise Diagnostic(
+                    "R0207",
+                    f"expected Nat count, found {count.ty}",
+                    count.span,
+                    "Use a Nat as the iteration count.",
+                )
+            step_types[binding.id] = built[-1][0].ty
+            continue
+        elif expr.kind == "Iter" and binding:
+            step, body_uses = built.pop()
+            base, base_uses = built.pop()
+            count, uses = built.pop()
+            captures = body_uses.keys() - {binding.id}
+            if captures:
+                key = min(captures, key=lambda k: body_uses[k].start)
+                raise Diagnostic(
+                    "R0208",
+                    f"iter step captures outer linear variable {names[key]}",
+                    body_uses[key],
+                    "Use only the iteration variable in the step. Pass other data through the base.",
+                    related=(binding.span,),
+                )
+            if binding.id not in body_uses:
+                raise Diagnostic(
+                    "R0202",
+                    f"unused variable {expr.name}",
+                    binding.span,
+                    f"Use {expr.name} exactly once in the step.",
+                )
+            if step.ty != base.ty:
+                raise Diagnostic(
+                    "R0209",
+                    f"iter step must return {base.ty}, found {step.ty}",
+                    step.span,
+                    "Return a value of the base type at each step.",
+                    related=(base.span,),
+                )
+            overlap = uses.keys() & base_uses.keys()
+            if overlap:
+                key = min(overlap, key=lambda k: base_uses[k].start)
+                raise Diagnostic(
+                    "R0201",
+                    f"variable {names[key]} used twice",
+                    base_uses[key],
+                    "rum is linear: each variable is used once. Use it in one place, or in both branches of an if.",
+                    related=(uses[key],),
+                )
+            uses.update(base_uses)
+            ty = base.ty
+            children = (count, base, step)
         elif expr.kind == "Var" and binding:
-            ty = binding.ty
+            ty = binding.ty if binding.ty is not None else step_types[binding.id]
             names[binding.id] = expr.name or ""
             uses[binding.id] = expr.name_span or expr.span
         elif expr.kind == "Fun" and binding:
@@ -498,6 +646,7 @@ def check(program: Program | str) -> TypedProgram:
                     f"Use {expr.name} exactly once in the body, or remove the binder.",
                 )
             del uses[binding.id]
+            assert binding.ty is not None
             ty = Type("Fun", binding.ty, body.ty)
             children = (body,)
         elif expr.kind == "App":
@@ -624,13 +773,19 @@ def verify_tir_fragment(
     binders = set(bindings)
     scope = dict(bindings)
     names = {name for name, _ in bindings.values()}
-    work = [(root, False)]
+    work = [(root, "enter")]
     while work:
-        n, leaving = work.pop()
+        n, action = work.pop()
         b = n.binder
-        if leaving:
+        if action == "bind_step":
+            assert b is not None and n.name is not None
+            names.add(n.name)
+            scope[b] = (n.name, n.ty)
+            work.append((n.children[2], "enter"))
+            continue
+        if action == "exit":
             active.remove(n.id)
-            if n.kind == "Fun" and b is not None:
+            if n.kind in ("Fun", "Iter") and b is not None:
                 names.remove(scope.pop(b)[0])
             continue
         if type(n.id) is not int or not 0 <= n.id < 2**32 or n.id in active:
@@ -650,11 +805,22 @@ def verify_tir_fragment(
             continue
         ids[n.id] = n
         active.add(n.id)
-        work.append((n, True))
-        arity = {"True": 0, "False": 0, "Var": 0, "Fun": 1, "App": 2, "If": 3}
+        work.append((n, "exit"))
+        arity = {
+            "True": 0,
+            "False": 0,
+            "Var": 0,
+            "Fun": 1,
+            "App": 2,
+            "If": 3,
+            "Numeral": 0,
+            "Zero": 0,
+            "Succ": 1,
+            "Iter": 3,
+        }
         if arity.get(n.kind) != len(n.children):
             raise IrViolation(n, "unknown node kind or wrong arity")
-        if n.kind in ("Var", "Fun"):
+        if n.kind in ("Var", "Fun", "Iter"):
             if (
                 type(b) is not int
                 or not 0 <= b < 2**32
@@ -662,6 +828,16 @@ def verify_tir_fragment(
                 or not _identifier(n.name)
             ):
                 raise IrViolation(n, "bad binder")
+        elif n.kind == "Numeral":
+            if (
+                b is not None
+                or not n.name
+                or not n.name.isascii()
+                or not n.name.isdecimal()
+                or len(n.name) > 10
+                or int(n.name) >= 2**32
+            ):
+                raise IrViolation(n, "invalid numeral")
         elif b is not None or n.name is not None:
             raise IrViolation(n, "unexpected binder metadata")
         if n.kind == "Var":
@@ -670,6 +846,32 @@ def verify_tir_fragment(
         elif n.kind in ("True", "False"):
             if n.ty != BOOL or n.ctx:
                 raise IrViolation(n, "invalid Boolean literal")
+        elif n.kind in ("Zero", "Numeral"):
+            if n.ty != NAT or n.ctx:
+                raise IrViolation(n, "invalid natural")
+        elif n.kind == "Succ":
+            child = n.children[0]
+            if n.ty != NAT or child.ty != NAT or child.ctx != n.ctx:
+                raise IrViolation(n, "invalid successor")
+        elif n.kind == "Iter":
+            if b is None or b in binders or not n.name or n.name in names:
+                raise IrViolation(n, "binder id repeated or name shadowed")
+            count, base, step = n.children
+            if (
+                count.ty != NAT
+                or step.ty != n.ty
+                or base.ty != n.ty
+                or step.ctx != (b,)
+            ):
+                raise IrViolation(n, "iteration types or step context invalid")
+            if not set(count.ctx).isdisjoint(base.ctx) or set(n.ctx) != {
+                *count.ctx,
+                *base.ctx,
+            }:
+                raise IrViolation(n, "iteration does not split its context")
+            binders.add(b)
+            work.extend(((n, "bind_step"), (base, "enter"), (count, "enter")))
+            continue
         elif n.kind == "Fun":
             if b is None or b in binders or not n.name or n.name in names:
                 raise IrViolation(n, "binder id repeated or name shadowed")
@@ -695,4 +897,4 @@ def verify_tir_fragment(
                 raise IrViolation(n, "application types disagree")
             if not set(fn.ctx).isdisjoint(arg.ctx) or set(n.ctx) != {*fn.ctx, *arg.ctx}:
                 raise IrViolation(n, "application does not split its context")
-        work.extend((child, False) for child in reversed(n.children))
+        work.extend((child, "enter") for child in reversed(n.children))

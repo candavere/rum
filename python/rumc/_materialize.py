@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 
 from ._store import BufferStore
-from .errors import RumDeviceError
+from .errors import RumDeviceError, RumShapeError
 from .lir import Buffer, Layout, Op
 
 Device = str | torch.device
@@ -55,6 +55,29 @@ def _constant(buf: Buffer, anchor: Tensor) -> Tensor:
 
 
 def _schedule(ops: tuple[Op, ...]) -> tuple[Op, ...]:
+    # Child tapes are needed only for non-inlined regions. Visit each
+    # lexical plan once to find them, then schedule from the leaves up.
+    pending = [ops]
+    bodies: list[Op] = []
+    compiled: dict[int, tuple[Op, ...]] = {}
+    while pending:
+        for node in pending.pop():
+            if node.tag in ("Unfold", "LambdaRegion"):
+                bodies.append(node)
+            pending.extend(branch.plan for branch in node.branches)
+    for node in reversed(bodies):
+        body = node.branches[0]
+        scheduled = _flatten(body.plan, compiled)
+        compiled[id(node)] = (
+            *scheduled,
+            Op("Output", (len(scheduled) - 1,), scheduled[-1].shape),
+        )
+    return _flatten(ops, compiled)
+
+
+def _flatten(
+    ops: tuple[Op, ...], compiled: dict[int, tuple[Op, ...]]
+) -> tuple[Op, ...]:
     # Translate verified lexical references to a flat, statically ordered tape.
     flat: list[Op] = []
     work: list[tuple[Op, list[int], tuple[int, ...]]] = []
@@ -63,9 +86,14 @@ def _schedule(ops: tuple[Op, ...]) -> tuple[Op, ...]:
     work.extend((op, refs, ()) for op in reversed(ops))
     while work:
         op, indices, params = work.pop()
-        if op.tag == "Param":
+        if op.tag == "Param" and params:
             indices.append(params[op.slot])
             continue
+        if op.tag in ("Unfold", "LambdaRegion"):
+            # Schedule the body once. Only its runtime invocation count varies.
+            body = op.branches[0]
+            tape = compiled[id(op)]
+            op = replace(op, branches=(replace(body, plan=tape, result=len(tape) - 1),))
         if op.tag == "IfRegion":
             captures = tuple(indices[j] for j in op.args[1:])
             yes, no = op.branches
@@ -81,7 +109,11 @@ def _schedule(ops: tuple[Op, ...]) -> tuple[Op, ...]:
             continue
         if op.tag == "Mix":
             selector, then_refs, else_refs = mix.pop()
-            lowered = replace(op, args=(selector, then_refs[-1], else_refs[-1]))
+            lowered = replace(
+                op,
+                tag="MixNat" if op.shape == (-1,) else "Mix",
+                args=(selector, then_refs[-1], else_refs[-1]),
+            )
         else:
             lowered = replace(op, args=tuple(indices[j] for j in op.args))
         indices.append(len(flat))
@@ -104,18 +136,146 @@ def materialize(
     return Plan(_schedule(layout.plan), constants, anchor)
 
 
+def _padded_sum(a: Tensor, b: Tensor) -> Tensor:
+    common = max(a.shape[-1], b.shape[-1])
+    return torch.nn.functional.pad(
+        a, (0, common - a.shape[-1])
+    ) + torch.nn.functional.pad(b, (0, common - b.shape[-1]))
+
+
+def _power_sum(
+    op: Op,
+    count: Tensor,
+    state: Tensor,
+    constants: dict[str, Tensor],
+    batch: tuple[int, ...],
+) -> Tensor:
+    size = count.shape[-1]
+    # For finite maps with a repeated power, collect the weights of
+    # identical powers. The prefix preceding the cycle is not repeated.
+    powers = constants[op.buf]
+    period = powers.shape[0] - op.cycle
+    weights = torch.stack(
+        [
+            count[..., j]
+            if j < op.cycle and j < size
+            else count[..., j : j + 1].sum(-1)
+            if j < op.cycle
+            else count[..., j::period].sum(-1)
+            for j in range(powers.shape[0])
+        ],
+        dim=-1,
+    )
+    flat = state.flatten(start_dim=len(batch))
+    states = torch.einsum("kij,...j->...ki", powers, flat)
+    return torch.einsum("...k,...ki->...i", weights, states).reshape(batch + op.shape)
+
+
 def execute(
     ops: tuple[Op, ...],
     inputs: tuple[Tensor, ...],
     constants: dict[str, Tensor],
     anchor: Tensor,
     batch: tuple[int, ...],
+    limit: int = 4096,
 ) -> Tensor:
-    """Run the finite linear fragment. No data-dependent host decisions."""
+    """Run the linear fragment. No data-dependent host decisions."""
     values: list[Tensor] = []
-    for op in ops:
-        if op.tag in ("Input", "Param"):
+    # A shape-driven interpreter stack avoids host recursion even for
+    # deeply nested iteration bodies. Each frame retains its own SSA table.
+    frames: list[
+        tuple[tuple[Op, ...], tuple[Tensor, ...], list[Tensor], int, int, Tensor]
+    ] = []
+    pc = 0
+    state: Tensor
+    result: Tensor
+    while pc < len(ops):
+        op = ops[pc]
+        pc += 1
+        if op.tag == "Output" and frames:
+            state = values[op.args[0]]
+            ops, inputs, values, pc, k, total = frames.pop()
+            loop = ops[pc - 1]
+            count = values[loop.args[0]]
+            axes = batch + (1,) * len(loop.shape)
+            term = count[..., k].reshape(axes) * state
+            total = _padded_sum(total, term) if loop.shape == (-1,) else total + term
+            if k + 1 < count.shape[-1]:
+                frames.append((ops, inputs, values, pc, k + 1, total))
+                ops = loop.branches[0].plan
+                inputs = (state,)
+                values = []
+                pc = 0
+                continue
+            result = total
+        elif op.tag in ("Input", "Param"):
             result = inputs[op.slot]
+        elif op.tag == "Basis" and op.shape == (-1,):
+            if op.index >= limit:
+                raise RumShapeError(
+                    f"Nat basis {op.index} exceeds support budget {limit}"
+                )
+            indices = torch.arange(op.index + 1, device=anchor.device)
+            result = (
+                (indices == op.index).to(anchor.dtype).expand(batch + (op.index + 1,))
+            )
+        elif op.tag == "Shift":
+            operand = values[op.args[0]]
+            if operand.shape[-1] >= limit:
+                raise RumShapeError(
+                    f"succ needs Nat support {operand.shape[-1] + 1}, budget {limit}",
+                    "Raise max_nat_support or reduce the input length.",
+                )
+            result = torch.nn.functional.pad(operand, (1, 0))
+        elif op.tag == "Add":
+            result = _padded_sum(values[op.args[0]], values[op.args[1]])
+        elif op.tag == "MixNat":
+            a, b, c = op.args
+            result = _padded_sum(
+                values[a][..., 0:1] * values[b], values[a][..., 1:2] * values[c]
+            )
+        elif op.tag == "LambdaRegion":
+            graph = op.branches[0]
+            outer = tuple(values[j] for j in op.args)
+            domain = graph.params[-1].shape
+            width = op.shape[1]
+            if prod(op.shape) == 0:
+                result = anchor.new_empty(batch + op.shape)
+                for capture in outer:
+                    result = result + capture.flatten(start_dim=len(batch))[
+                        ..., :0
+                    ].sum(-1).reshape(batch + (1, 1))
+            else:
+                basis_axis = torch.arange(width, device=anchor.device)
+                columns: list[Tensor] = []
+                for col in range(width):
+                    arg = (
+                        (basis_axis == col)
+                        .to(anchor.dtype)
+                        .reshape(domain)
+                        .expand(batch + domain)
+                    )
+                    column = execute(
+                        graph.plan, (*outer, arg), constants, anchor, batch, limit
+                    )
+                    columns.append(column.flatten(start_dim=len(batch)))
+                result = torch.stack(columns, dim=-1)
+        elif op.tag == "Unfold":
+            count = values[op.args[0]]
+            state = values[op.args[1]]
+            if op.buf:
+                result = _power_sum(op, count, state, constants, batch)
+            else:
+                axes = batch + (1,) * len(op.shape)
+                total = count[..., 0].reshape(axes) * state
+                if count.shape[-1] > 1:
+                    frames.append((ops, inputs, values, pc, 1, total))
+                    ops = op.branches[0].plan
+                    inputs = (state,)
+                    values = []
+                    pc = 0
+                    continue
+                result = total
         elif op.tag == "Basis":
             indices = torch.arange(prod(op.shape), device=anchor.device)
             result = (indices == op.index).to(anchor.dtype).reshape(op.shape)

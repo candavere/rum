@@ -32,7 +32,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
             )
         if command == "run":
             sub.add_argument(
-                "inputs", nargs="*", help="true, false, or a numeric JSON tensor"
+                "inputs",
+                nargs="*",
+                help="true, false, a natural number, or a numeric JSON tensor",
             )
     return parser.parse_args(argv)
 
@@ -47,11 +49,19 @@ def _numbers(x: object) -> bool:
     )
 
 
-def _input(text: str, index: int, *, device: Any, dtype: Any) -> Any:
+def _input(
+    text: str, index: int, *, device: Any, dtype: Any, natural: bool = False
+) -> Any:
     import torch
 
     value = json.loads(text)
-    if isinstance(value, bool):
+    if natural and type(value) is int:
+        if not 0 <= value < 4096:
+            raise ValueError(
+                f"input {index}: Nat literal outside the default support budget"
+            )
+        return (torch.arange(value + 1, device=device) == value).to(dtype)
+    if isinstance(value, bool) and not natural:
         value = [1, 0] if value else [0, 1]
     if not isinstance(value, list) or not _numbers(cast(list[object], value)):
         raise ValueError(
@@ -88,7 +98,14 @@ def main(argv: list[str] | None = None) -> int:
             print(model.lir())
             return 0
         values = [
-            _input(s, i, device=opts.device, dtype=dtype)
+            _input(
+                s,
+                i,
+                device=opts.device,
+                dtype=dtype,
+                natural=i < len(model.signature.inputs)
+                and model.signature.inputs[i].ty.kind == "Nat",
+            )
             for i, s in enumerate(opts.inputs)
         ]
         with torch.no_grad():

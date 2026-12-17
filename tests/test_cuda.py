@@ -118,3 +118,50 @@ def test_cuda_forced_commuting_gradients():
         torch.autograd.functional.jacobian(mod, (b, x)),
         (torch.stack((x.flip(0), x), dim=1), torch.stack((b.flip(0), b))),
     )
+
+
+_NAT_STEP = "def f:Nat->Bool->Bool = fun n:Nat. fun x:Bool. iter n {zero=>x;succ y=>if y then false else true}"
+_NAT_SUM = "def f:Nat->Nat->Nat = fun n:Nat. fun x:Nat. iter n {zero=>x;succ y=>succ y}"
+_NAT_MIX = """def f:Bool->Nat->Nat = fun b:Bool. fun x:Nat.
+(if b then (fun p:Nat. p) else (fun q:Nat. succ q)) (succ x)"""
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("batch", [1, 3, 128])
+def test_cuda_nat_matrix(dtype, batch):
+    device = "cuda"
+    count = torch.tensor([0.25, 0.5, 0.25], device=device, dtype=dtype).expand(batch, 3)
+    x = torch.tensor([0.5, 0.25], device=device, dtype=dtype).expand(batch, 2)
+    for src, expected in (
+        (_NAT_STEP, [0.375, 0.375]),
+        (_NAT_SUM, [0.125, 0.3125, 0.25, 0.0625]),
+    ):
+        mod = rumc.compile(src, device=device, dtype=dtype)
+        y = mod(count, x)
+        gold = torch.tensor(expected, device=device, dtype=dtype).expand(batch, -1)
+        assert y.dtype == dtype and y.device == x.device
+        torch.testing.assert_close(y, gold, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("src", [_NAT_SUM, _NAT_STEP, _NAT_MIX])
+def test_cuda_nat_capture_and_no_sync(src, request):
+    request.addfinalizer(torch._dynamo.reset)
+    torch._dynamo.reset()
+    mod = rumc.compile(src, device="cuda")
+    compiled = torch.compile(mod, fullgraph=True, dynamic=False)
+    for length in (1, 3, 7):
+        x = torch.arange(1, length + 1, device="cuda", dtype=torch.float32)
+        y = torch.tensor([0.75, 0.25], device="cuda")
+        inputs = (y, x) if src == _NAT_MIX else (x, y)
+        gold = mod(*inputs)
+        exported = torch.export.export(mod, inputs).module()
+        compiled(*inputs)
+        exported(*inputs)
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            checked = (mod(*inputs), compiled(*inputs), exported(*inputs))
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        for actual in checked:
+            torch.testing.assert_close(actual, gold, rtol=0, atol=0)

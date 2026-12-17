@@ -1,0 +1,11 @@
+--- a/python/rumc/_materialize.py
++++ b/python/rumc/_materialize.py
+@@ -198,7 +198,7 @@
+             loop = ops[pc - 1]
+             count = values[loop.args[0]]
+             axes = batch + (1,) * len(loop.shape)
+-            term = count[..., k].reshape(axes) * state
++            term = count[..., k].reshape(axes) * state.detach()
+             total = _padded_sum(total, term) if loop.shape == (-1,) else total + term
+             if k + 1 < count.shape[-1]:
+                 frames.append((ops, inputs, values, pc, k + 1, total))

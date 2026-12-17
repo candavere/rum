@@ -1,8 +1,8 @@
 # rum
 
 rum compiles typed linear rules into differentiable PyTorch modules.
-The current language supports Booleans, opaque `Vec[n]` inputs, typed
-functions, application and soft conditionals. Each bound variable must be
+It supports Booleans, naturals, opaque `Vec[n]` inputs, typed functions,
+application, soft conditionals and iteration. Each bound variable must be
 used exactly once on each branch path.
 
 ## Install and run
@@ -14,79 +14,98 @@ python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2
 python -m pip install .
 python -m rumc check examples/identity.rum
 python -m rumc run examples/identity.rum true
-python -m rumc run examples/identity.rum '[0.25, 0.75]' --dtype float64
 python -m rumc run examples/apply.rum '[[0,1],[1,0]]' true
-python -m rumc lir examples/apply.rum
-python -m rumc check examples/guard.rum
-python -m rumc run examples/guard.rum true true
 python -m rumc run examples/guard.rum '[0.25, 0.75]' '[0.8, 0.2]' --dtype float64
+python -m rumc check examples/parity.rum
+python -m rumc run examples/parity.rum 501
+python -m rumc run examples/parity.rum '[0.1, 0.4, 0.2, 0.3]' --dtype float64
+python -m rumc run examples/add.rum '[0,1]' '[0,0,1,0]'
+python -m rumc lir examples/parity.rum
 ```
 
 Pass one JSON argument per parameter. The Boolean axis is **[true, false]**:
 true is `[1,0]` and false is `[0,1]`.
-Matrices use [output,input]. Give every input the same optional leading batch
-size. For CUDA, use the corresponding PyTorch 2.10 CUDA build and pass
+Matrices use `[output,input]`. Give every input the same optional leading batch
+size. Nat inputs can have different support lengths even in the same call.
+For CUDA, install the corresponding PyTorch 2.10 CUDA build and pass
 `--device cuda`. With no device argument the CLI uses CPU.
+
+At a Nat input, an integer such as `501` is shorthand for a one-hot vector
+with the coordinate at index 501 set. A JSON array provides the actual
+coordinates, so `[0,1]` represents 1 and `[0,0,1,0]` represents 2 with one
+extra zero. The parity example returns `[1.0,0.0]` for 501 (odd) or
+approximately `[0.7,0.3]` for the soft vector above. The addition example
+returns `[0.0,0.0,0.0,1.0,0.0]`, the basis for 3 with trailing padding.
+The CLI prints coordinates, not decoded values.
 
 ## Language
 
 | Form | Example |
 | --- | --- |
 | Definition | `def identity : Bool -> Bool = fun x: Bool. x` |
-| Literal | `true`, `false` |
+| Boolean literals | `true`, `false` |
+| Natural literals and successor | `zero`, `27`, `succ 27` |
 | Function | `fun f: Bool -> Bool. f true` |
 | Application | `(fun x: Bool. x) false` |
 | Opaque vector type | `Vec[3]`, passed as a numeric vector of length 3 |
 | Strict conditional | `if b then x else (if x then false else true)` |
+| Iteration | `iter n { zero => m ; succ y => succ y }` |
 
-Both branches must use the same linear variables, and the selector must use
-a disjoint set. The selector's true and false coordinates weight the two
-branch outputs; the compiled conditional is not a lazy branch. In the guard,
-a definite hazard returns `[0, g_true + g_false]` (false for a normalized decision vector), and a definite absence of hazard returns
-the go input.
+Both conditional branches must use the same linear variables, and the
+selector must use a disjoint set. The selector's true and false coordinates
+weight the two branch outputs; the compiled conditional is not a lazy
+branch. In the guard, a definite hazard returns `[0, g_true + g_false]`
+(false for a normalized decision vector), and a definite absence of hazard
+returns the go input.
 
-## Scope
+In an iteration, the count must have type `Nat`. The base and body must
+have the same type, and the body may use only its iteration variable.
+For a basis count `k`, the result is the body applied `k` times to the base.
+For a soft count, its coordinates weight all those results, including the
+base at coordinate zero. Nat results of different lengths are zero-padded
+to the longer length before weighting and summing.
 
-This development build implements a small strict language. It does not yet
-support externs, naturals, automatic copy and discard, trainable modes,
-certificates or a proof of compiler correctness. Numerical agreement on tests is not a proof.
-No soft input is checked for calibration. MIT license.
+## Limits
+
+Nat does not have a fixed semantic cutoff. Execution reads the support
+length from the tensor shape. Successor grows that length by one, and
+iteration work can grow with the count's support. The default
+`max_nat_support=4096` limits the number of coordinates, not the meaning
+of a value. In Python, set the limit with
+`rumc.compile(program, max_nat_support=8192)` if you need a larger budget.
+Exceeding it gives `R0404` when known at compile time or
+`RumShapeError` (`R0701`) for input-dependent shapes. A function over Nat
+can be used internally but cannot cross a boundary that requires a finite
+function matrix (`R0403`).
+
+This development build does not yet support externs, automatic copy and
+discard, trainable modes, certificates or a proof of compiler correctness.
+Numerical agreement on tests is not a proof. The synthetic guard experiment
+does not establish safety in a real system. Soft inputs are not checked for
+calibration. MIT license.
 
 ## Development checks
 
 Use Python 3.12, Git and uv on Linux x86-64. The lockfile separates the CPU
-and CUDA 12.8 PyTorch builds. For a CPU development run:
+and CUDA 12.8 PyTorch builds. Use `just check-cpu` for the CPU profile:
 
 ```sh
-uv sync --locked --extra cpu --group dev --group test
-. .venv/bin/activate
-ruff check .
-pyright --pythonpath .venv/bin/python
-RUM_PROFILE=ci python -m pytest -q
-python tools/run_mutants.py
+uv sync --locked --python 3.12 --extra cpu --group dev --group test
+RUM_PROFILE=ci just check-cpu
 ```
 
-For a GPU run, use the cu128 extra instead of cpu, then set
-`RUM_REQUIRE_CUDA=1` for pytest. A CPU run is not a device qualification.
-The mutation runner checks an unmodified baseline, then applies each
-registered patch in isolation and requires the named test to detect it.
-
-## Automated checks
-
-For CUDA tests on Linux, use Python 3.12, uv, and just:
+For CUDA tests on Linux with a CUDA-capable GPU:
 
 ```sh
 uv sync --locked --python 3.12 --extra cu128 --group dev --group test
-just check-cuda
+RUM_PROFILE=ci just check-cuda
 ```
 
-The command requires a working CUDA device and writes per-command exit status
-and timing to `results/cuda.jsonl`. It fails on the first unsuccessful
-check. It does not treat unavailable CUDA or an omitted device suite as a
-pass. The executable without just is
-`uv run --no-sync python tools/run_checks.py --target cuda`.
-
-For CPU development on Linux x86-64, use
-`uv sync --locked --python 3.12 --extra cpu --group dev --group test`
-followed by `just check-cpu`. CPU checks write `results/cpu.jsonl` and do
-not qualify as target validation.
+The CUDA check requires a working device and does not count unavailable CUDA
+or omitted device tests as a pass. Without `just`, run
+`RUM_PROFILE=ci uv run --no-sync python tools/run_checks.py --target cuda`
+(or `--target cpu` for the CPU profile). The commands record results in
+`results/cuda.jsonl` and `results/cpu.jsonl`, respectively. The mutation
+runner checks a clean baseline, then applies each registered patch in
+isolation and requires the named test to detect it. CPU results do not
+qualify as CUDA validation.

@@ -1,0 +1,15 @@
+--- a/python/rumc/_materialize.py
++++ b/python/rumc/_materialize.py
+@@ -122,10 +122,8 @@
+
+
+ def _padded_sum(a: Tensor, b: Tensor) -> Tensor:
+-    common = max(a.shape[-1], b.shape[-1])
+-    return torch.nn.functional.pad(
+-        a, (0, common - a.shape[-1])
+-    ) + torch.nn.functional.pad(b, (0, common - b.shape[-1]))
++    common = min(a.shape[-1], b.shape[-1])
++    return a[..., :common] + b[..., :common]
+
+
+ def _power_sum(

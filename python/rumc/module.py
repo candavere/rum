@@ -37,7 +37,7 @@ class CompiledModule(nn.Module):
     """The frozen compiled weights compute the program in true-first coordinates.
 
     Each input must be either unbatched or carry one consistent leading batch
-    axis. This implementation accepts only the closed Boolean, vector and function language.
+    axis. This implementation accepts the closed Boolean, vector, Nat and function language.
     """
 
     _target: Tensor
@@ -81,6 +81,7 @@ class CompiledModule(nn.Module):
         self._ops = plan.ops
         self._signature = Signature(self._layout.inputs, self._layout.output)
         self._budget = max_dense_elems
+        self._nat_limit = max_nat_support
         self.register_buffer("_target", plan.anchor, persistent=False)
         self._names = tuple(plan.constants)
         for name, tensor in plan.constants.items():
@@ -109,13 +110,24 @@ class CompiledModule(nn.Module):
                 )
             if i == 0 and x.ndim == len(slot.shape) + 1:
                 batch = (x.shape[0],)
-            if tuple(x.shape) != batch + slot.shape:
+            if slot.shape == (-1,):
+                if (
+                    x.ndim != len(batch) + 1
+                    or tuple(x.shape[:-1]) != batch
+                    or not 1 <= x.shape[-1] <= self._nat_limit
+                ):
+                    raise RumShapeError(
+                        f"slot {i} ({slot.name}) expected batch {batch} and Nat support in "
+                        f"1..{self._nat_limit}, found {tuple(x.shape)}",
+                        "Keep one nonempty support axis within max_nat_support.",
+                    )
+            elif tuple(x.shape) != batch + slot.shape:
                 raise RumShapeError(
                     f"slot {i} ({slot.name}) expected {batch + slot.shape}, "
                     f"found {tuple(x.shape)}"
                 )
         constants = {name: getattr(self, name) for name in self._names}
-        return execute(self._ops, args, constants, anchor, batch)
+        return execute(self._ops, args, constants, anchor, batch, self._nat_limit)
 
     def _apply(
         self, fn: Callable[[Tensor], Tensor], recurse: bool = True
@@ -176,6 +188,12 @@ class CompiledModule(nn.Module):
     def to_dense(self) -> Tensor:
         """Return the tensor in output-first, reversed curried argument order."""
         slots = self.signature.inputs
+        if slots and any(s.ty.kind == "Nat" for s in (*slots, self.signature.output)):
+            raise RumError(
+                "R0403",
+                "a function over Nat has no finite dense tensor",
+                hint="Apply the function to a finite support with forward.",
+            )
         dims = [prod(s.shape) for s in slots]
         size = prod(dims) * prod(self.signature.output.shape)
         if size > self._budget:

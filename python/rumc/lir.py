@@ -17,7 +17,7 @@ from string import ascii_letters
 from blake3 import blake3
 
 from .errors import RumError
-from .frontend import BOOL, Node, Type, TypedProgram, verify_tir
+from .frontend import BOOL, NAT, Node, Type, TypedProgram, verify_tir
 
 RUM_IR_VERSION = 1
 _U64 = (1 << 64) - 1
@@ -47,6 +47,12 @@ def dim(ty: Type) -> int:
         t = work.pop()
         if t.arg is not None and t.result is not None:
             work.extend((t.arg, t.result))
+        elif t.kind == "Nat":
+            raise _fail(
+                "R0403",
+                f"{ty} has no finite materialized dimension",
+                "Apply the function inside the program and keep Nat axes symbolic.",
+            )
         else:
             total *= 2 if t.size is None else t.size
             if total > _U64:
@@ -57,6 +63,10 @@ def dim(ty: Type) -> int:
 
 
 def shape(ty: Type) -> Shape:
+    # The dynamic axis is resolved by its defining SSA operation, not a
+    # globally shared unknown. Two different Nat inputs can differ in length.
+    if ty.kind == "Nat":
+        return (-1,)
     if ty.arg is not None and ty.result is not None:
         dim(ty)
         return dim(ty.result), dim(ty.arg)
@@ -91,6 +101,7 @@ class Op:
     columns: tuple[int, ...] = ()
     rows: tuple[tuple[int, ...], ...] = ()
     spine: int = 0
+    cycle: int = -1
 
 
 @dataclass(frozen=True)
@@ -117,6 +128,8 @@ def canonical(lay: Layout) -> bytes:
 
     def flat(op: Op) -> tuple[object, ...]:
         legacy = (op.tag, op.args, op.shape, op.slot, op.index, op.buf, op.spec)
+        if op.tag == "Unfold":
+            return (*legacy, str(op.ty), len(op.branches), op.cycle)
         if op.tag in ("ContractCaptured", "ContractFactors"):
             return (*legacy, str(op.ty), len(op.branches), op.rows, op.spine)
         if op.tag == "ContractStatic":
@@ -207,7 +220,9 @@ def verify_lir(layout: Layout) -> None:
         all(s.shape == shape(s.ty) for s in (*layout.inputs, layout.output)),
         "incorrect signature",
     )
-    _check(layout.output.ty.kind in ("Bool", "Vec"), "expected fully applied output")
+    _check(
+        layout.output.ty.kind in ("Bool", "Vec", "Nat"), "expected fully applied output"
+    )
     _check(bool(layout.plan) and layout.plan[-1].tag == "Output", "missing Output")
     data = {b.name: b for b in layout.buffers}
     _check(len(data) == len(layout.buffers), "duplicate buffer name")
@@ -262,14 +277,22 @@ def verify_lir(layout: Layout) -> None:
                     op.tag in ("ContractCaptured", "ContractFactors")
                     or (not op.rows and op.spine == 0)
                 )
-                and (op.tag == "ConstTensor" or op.buf == "")
+                and (op.tag in ("ConstTensor", "Unfold") or op.buf == "")
+                and type(op.cycle) is int
+                and (op.tag == "Unfold" or op.cycle == -1)
                 and (op.tag == "Einsum" or op.spec == "")
-                and (op.tag == "IfRegion" or not op.branches),
+                and (
+                    op.tag in ("IfRegion", "Unfold", "LambdaRegion") or not op.branches
+                ),
                 f"unexpected op metadata %{i}",
             )
             _check(
-                all(type(a) is int and 0 <= a <= _U64 for a in op.shape)
-                and prod(op.shape) <= _U64,
+                (op.ty == NAT and op.shape == (-1,) and type(op.shape[0]) is int)
+                or (
+                    op.ty != NAT
+                    and all(type(a) is int and 0 <= a <= _U64 for a in op.shape)
+                    and prod(op.shape) <= _U64
+                ),
                 f"bad shape %{i}",
             )
             if op.tag in ("Input", "Param"):
@@ -286,6 +309,86 @@ def verify_lir(layout: Layout) -> None:
                     f"bad slot %{i}",
                 )
                 slots.append(op.slot)
+            elif op.tag == "Basis" and op.ty == NAT:
+                _check(
+                    not args and type(op.index) is int and 0 <= op.index < _U64,
+                    "bad Nat basis",
+                )
+            elif op.tag == "Shift":
+                _check(len(refs) == 1 and refs[0].ty == op.ty == NAT, "bad Nat shift")
+            elif op.tag == "Add":
+                _check(
+                    len(refs) == 2
+                    and refs[0].ty == refs[1].ty == op.ty == NAT
+                    and op.args[0] != op.args[1],
+                    "bad Nat add",
+                )
+            elif op.tag == "LambdaRegion":
+                _check(
+                    op.ty is not None
+                    and op.ty.arg is not None
+                    and op.ty.result is not None
+                    and op.shape == shape(op.ty)
+                    and len(op.branches) == 1
+                    and len(set(op.args)) == len(op.args)
+                    and any(ref.ty == NAT for ref in refs),
+                    "invalid function region",
+                )
+                assert (
+                    op.ty is not None
+                    and op.ty.arg is not None
+                    and op.ty.result is not None
+                )
+                fn_body = op.branches[0]
+                _check(
+                    len(fn_body.params) == len(refs) + 1
+                    and all(
+                        s.ty == ref.ty and s.shape == ref.shape == shape(s.ty)
+                        for s, ref in zip(fn_body.params[:-1], refs, strict=True)
+                    )
+                    and fn_body.params[-1].ty == op.ty.arg
+                    and fn_body.params[-1].shape == shape(op.ty.arg),
+                    "function region signature mismatch",
+                )
+                result_slot = Slot("result", op.ty.result, shape(op.ty.result))
+                pending.append(
+                    (fn_body.plan, fn_body.params, fn_body.result, result_slot, True)
+                )
+            elif op.tag == "Unfold":
+                _check(
+                    len(refs) == 2
+                    and op.args[0] != op.args[1]
+                    and refs[0].ty == NAT
+                    and refs[1].ty == op.ty
+                    and op.ty is not None
+                    and refs[1].shape == op.shape == shape(op.ty)
+                    and len(op.branches) == 1,
+                    "invalid iteration",
+                )
+                assert op.ty is not None
+                body = op.branches[0]
+                _check(
+                    len(body.params) == 1
+                    and body.params[0].ty == op.ty
+                    and body.params[0].shape == op.shape,
+                    "invalid iteration parameter",
+                )
+                pending.append(
+                    (body.plan, body.params, body.result, body.params[0], True)
+                )
+                if op.buf:
+                    _check(op.ty != NAT and op.buf in data, "invalid iteration powers")
+                    dims = data[op.buf].shape
+                    _check(
+                        len(dims) == 3
+                        and dims[0] >= 1
+                        and dims[1:] == (prod(op.shape),) * 2
+                        and 0 <= op.cycle < dims[0],
+                        "invalid power shapes",
+                    )
+                    used_buffers.add(op.buf)
+                else:
+                    _check(op.cycle == -1, "cycle without powers")
             elif op.tag == "Basis":
                 _check(
                     not args
@@ -466,7 +569,8 @@ def verify_lir(layout: Layout) -> None:
                 _check(False, f"unknown op %{i}")
             if typed:
                 _check(
-                    op.ty is not None and prod(op.shape) == dim(op.ty),
+                    op.ty is not None
+                    and (op.ty == NAT or prod(op.shape) == dim(op.ty)),
                     "invalid typed shape",
                 )
         _check(sorted(slots) == list(range(len(params))), "input coverage")
@@ -504,10 +608,18 @@ def show(layout: Layout) -> str:
             "Basis": str(op.index),
             "ConstTensor": op.buf,
             "Einsum": op.spec,
+            "Unfold": f"powers={op.buf} cycle={op.cycle}" if op.buf else "",
         }.get(op.tag, "")
         refs = ", ".join(f"%{j}" for j in op.args)
         lines.append(f"{indent}%{i} = {op.tag}({refs}) {detail} : {op.shape}")
-        for label, graph in reversed(tuple(zip(("then", "else"), op.branches))):
+        labels = (
+            ("step",)
+            if op.tag == "Unfold"
+            else ("column",)
+            if op.tag == "LambdaRegion"
+            else ("then", "else")
+        )
+        for label, graph in reversed(tuple(zip(labels, op.branches))):
             tasks.append(f"{indent}    yield %{graph.result}")
             tasks.extend(
                 (indent + "    ", j, q)
@@ -531,6 +643,14 @@ def make_layout(
         raise _fail("R0501", "spare dimensions unavailable", "Use slack=0.")
     if min(max_nat_support, max_plan_ops, max_dense_elems) < 0:
         raise ValueError("budgets must be nonnegative")
+
+    def region_layout() -> Layout:
+        from ._nat import finish
+        from ._regions import lower
+
+        raw = lower(program, max_dense_elems, max_plan_ops, max_nat_support)
+        return finish(raw, max_nat_support, max_dense_elems, max_plan_ops)
+
     types = list(program.types)
     visited: set[Type] = set()
     while types:
@@ -538,10 +658,8 @@ def make_layout(
         if t in visited:
             continue
         visited.add(t)
-        if t.kind == "Vec":
-            from ._regions import lower
-
-            return lower(program, max_dense_elems, max_plan_ops)
+        if t.kind in ("Vec", "Nat"):
+            return region_layout()
         if t.arg is not None and t.result is not None:
             types.extend((t.arg, t.result))
     todo = [program.root]
@@ -551,10 +669,8 @@ def make_layout(
         if id(node) in seen_nodes:
             continue
         seen_nodes.add(id(node))
-        if node.kind == "If":
-            from ._regions import lower
-
-            return lower(program, max_dense_elems, max_plan_ops)
+        if node.kind in ("If", "Iter", "Zero", "Numeral", "Succ"):
+            return region_layout()
         todo.extend(node.children)
     ops: list[Op] = []
     inputs: list[Slot] = []

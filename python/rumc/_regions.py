@@ -10,7 +10,7 @@ from math import prod
 from blake3 import blake3
 
 from .errors import RumError
-from .frontend import BOOL, Node, Type, TypedProgram
+from .frontend import BOOL, NAT, Node, Type, TypedProgram
 from .lir import (
     RUM_IR_VERSION,
     Buffer,
@@ -50,7 +50,14 @@ def _must(
         key = _key(n)
         if key in memo:
             continue
-        children = () if key in env or n.kind == "Fun" else n.children
+        # Neither a lambda nor the step region executes in this lexical scope.
+        children = (
+            ()
+            if key in env or n.kind == "Fun"
+            else n.children[:2]
+            if n.kind == "Iter"
+            else n.children
+        )
         if not done and children:
             todo.append((n, True))
             todo.extend((child, False) for child in reversed(children))
@@ -66,7 +73,7 @@ def _must(
                 nodes.update(memo[_key(child)])
         if (
             n.ty.kind != "Fun"
-            and n.kind not in ("True", "False", "Var")
+            and n.kind not in ("True", "False", "Var", "Zero", "Numeral")
             and (n.ctx or n.id in shared)
         ):
             nodes[key] = n
@@ -109,6 +116,31 @@ def _basis_step(
         return env[n.binder]
     if n.kind in ("True", "False"):
         return (0 if n.kind == "True" else 1,)
+    if n.kind in ("Zero", "Numeral"):
+        index = int(n.name or "0")
+        budget.check_support(index + 1)
+        return (index,)
+    if n.kind == "Succ":
+        positions = yield (n.children[0], env)
+        if positions:
+            budget.check_support(max(positions) + 2)
+        return tuple(i + 1 for i in positions)
+    if n.kind == "Iter":
+        count, base, step = n.children
+        assert n.binder is not None
+        if n.ty.kind == "Fun":
+            dim(n.ty)  # An infinite iteration state cannot cross the region.
+        indices = yield (count, env)
+        initial = yield (base, env)
+        output: list[int] = []
+        for index in indices:
+            budget.check_support(index + 1)
+            state = initial
+            for _ in range(index):
+                state = yield (step, {n.binder: state})
+            budget.basis_step(len(state))
+            output.extend(state)
+        return tuple(output)
     if n.kind == "If":
         cond, yes, no = n.children
         axes = yield (cond, env)
@@ -159,9 +191,15 @@ def _coords(
 
 class _Budget:
     def __init__(
-        self, root: Node, max_dense: int, max_ops: int, shared: frozenset[int]
+        self,
+        root: Node,
+        max_dense: int,
+        max_ops: int,
+        shared: frozenset[int],
+        max_nat_support: int = 4096,
     ) -> None:
         self.root = root
+        self.max_nat_support = max_nat_support
         self.shared = shared
         self.dense = max_dense
         self.ops = max_ops
@@ -169,6 +207,15 @@ class _Budget:
         self.basis_ops = 0
         self.dense_buffers = 0
         self.buffers: list[Buffer] = []
+
+    def check_support(self, length: int) -> None:
+        if length > self.max_nat_support:
+            raise RumError(
+                "R0404",
+                f"natural needs {length} coordinates, budget {self.max_nat_support}",
+                self.root.span,
+                "Raise max_nat_support.",
+            )
 
     def basis_step(self, count: int = 1) -> None:
         self.basis_ops += count
@@ -204,7 +251,7 @@ class _Scope:
                 self.budget.root.span,
                 "Pass a function input or raise max_plan_ops.",
             )
-        if op.tag not in ("Input", "Param", "Reshape", "Output"):
+        if op.ty != NAT and op.tag not in ("Input", "Param", "Reshape", "Output"):
             self.budget.reserve(prod(op.shape))
         assert op.ty is not None
         self.plan.append(op)
@@ -344,6 +391,35 @@ class _Scope:
             value = self.emit(
                 Op("Basis", (), (2,), index=0 if n.kind == "True" else 1, ty=BOOL)
             )
+        elif n.kind in ("Zero", "Numeral"):
+            index = int(n.name or "0")
+            self.budget.check_support(index + 1)
+            value = self.emit(Op("Basis", (), shape(NAT), ty=NAT, index=index))
+        elif n.kind == "Succ":
+            operand = yield (self, n.children[0], env, ())
+            value = self.emit(Op("Shift", (operand.ref,), shape(NAT), ty=NAT))
+        elif n.kind == "Iter":
+            count, base, step = n.children
+            assert n.binder is not None
+            state = Slot("state", n.ty, shape(n.ty))
+            num = yield (self, count, env, ())
+            initial = yield (self, base, env, ())
+            body = _Scope(self.budget)
+            param = body.emit(Op("Param", (), state.shape, slot=0, ty=n.ty))
+            result = yield (body, step, {n.binder: param}, ())
+            region = Region((state,), tuple(body.plan), result.ref)
+            op = Op(
+                "Unfold",
+                (num.ref, initial.ref),
+                state.shape,
+                ty=n.ty,
+                branches=(region,),
+            )
+            if n.ty != NAT:
+                from ._nat import with_powers
+
+                op = with_powers(op, n, self)
+            value = self.emit(op)
         elif n.kind == "App":
             fn, arg = n.children
             out_ty = n.ty
@@ -355,9 +431,18 @@ class _Scope:
             while head.kind == "App" and _key(head) not in env:
                 head, item = head.children
                 terms.append(item)
+            # Static coordinate tables only exist for finite inputs. If a
+            # term depends on an open Nat, compute its value directly instead
+            # of indexing a fictitious finite basis for its capture.
+            if any(env[k].ty == NAT for k in _captures(arg, env)):
+                dynamic = yield (self, arg, env, ())
+                return (yield (self, fn, env, (dynamic, *pending)))
             if (
                 out_ty.kind != "Fun"
                 and (head.kind == "Var" or _key(head) in env)
+                and not any(
+                    env[k].ty == NAT for t in terms[1:] for k in _captures(t, env)
+                )
                 and any(t.ty.kind == "Fun" and t.kind != "Var" for t in terms)
             ):
                 boundary = yield (self, head, env, ())
@@ -409,6 +494,38 @@ class _Scope:
                         and n.binder not in f.ctx
                     ):
                         return (yield (self, f, env, ()))
+                # The formal domain and codomain are finite, but a lexical
+                # capture may have a varying support. Introduce an explicit
+                # scope for its columns, binding the formal argument last.
+                keys = _captures(n, env)
+                if any(env[k].ty == NAT for k in keys):
+                    assert n.ty.arg is not None and n.binder is not None
+                    result_shape = shape(n.ty)
+                    self.budget.reserve(prod(result_shape))
+                    signature = tuple(
+                        Slot(f"p{i}", env[k].ty, shape(env[k].ty))
+                        for i, k in enumerate(keys)
+                    ) + (Slot("arg", n.ty.arg, shape(n.ty.arg)),)
+                    region_scope = _Scope(self.budget)
+                    bindings = {
+                        k: region_scope.emit(
+                            Op("Param", (), slot.shape, slot=i, ty=slot.ty)
+                        )
+                        for i, (k, slot) in enumerate(
+                            zip((*keys, n.binder), signature, strict=True)
+                        )
+                    }
+                    result = yield (region_scope, body, bindings, ())
+                    graph = Region(signature, tuple(region_scope.plan), result.ref)
+                    return self.emit(
+                        Op(
+                            "LambdaRegion",
+                            tuple(env[k].ref for k in keys),
+                            result_shape,
+                            ty=n.ty,
+                            branches=(graph,),
+                        )
+                    )
                 return self.closure(n, env)
             assert n.binder is not None
             return (
@@ -472,7 +589,9 @@ class _Scope:
 _LowerTask = tuple[_Scope, Node, dict[int, _Value], tuple[_Value, ...]]
 
 
-def lower(program: TypedProgram, max_dense: int, max_ops: int) -> Layout:
+def lower(
+    program: TypedProgram, max_dense: int, max_ops: int, max_nat_support: int = 4096
+) -> Layout:
     normalized = normalize(program, max_dense_elems=max_dense, max_plan_ops=max_ops)
     scope = _Scope(
         _Budget(
@@ -480,6 +599,7 @@ def lower(program: TypedProgram, max_dense: int, max_ops: int) -> Layout:
             max_dense,
             max_ops,
             getattr(normalized, "shared", frozenset()),
+            max_nat_support,
         )
     )
     slots: list[Slot] = []
@@ -523,3 +643,8 @@ def lower(program: TypedProgram, max_dense: int, max_ops: int) -> Layout:
     layout = replace(raw, hash=blake3(canonical(raw)).hexdigest())
     verify_lir(layout)
     return layout
+
+
+# Shared with finite power construction. Both passes charge the same budget.
+RegionScope = _Scope
+coordinates = _coords

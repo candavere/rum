@@ -15,9 +15,10 @@ from .errors import (
     RumModeError,
     RumShapeError,
 )
-from .evaluate import Value, VClosure, VFalse, VTrue, VVec, evaluate
+from .evaluate import Value, VClosure, VFalse, VNat, VTrue, VVec, evaluate
 from .frontend import (
     BOOL,
+    NAT,
     Diagnostic,
     IrViolation,
     Node,
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BOOL",
+    "NAT",
     "BufferStore",
     "CertificateError",
     "CompiledModule",
@@ -58,6 +60,7 @@ __all__ = [
     "TypedProgram",
     "VClosure",
     "VFalse",
+    "VNat",
     "VTrue",
     "VVec",
     "Value",

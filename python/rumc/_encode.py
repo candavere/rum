@@ -10,8 +10,8 @@ from torch import Tensor
 
 from ._materialize import Device, target, validate_pair
 from .errors import RumError, RumEvalError, RumShapeError
-from .evaluate import Value, VClosure, VFalse, VTrue, VVec
-from .frontend import BOOL, Node, Type
+from .evaluate import Value, VClosure, VFalse, VNat, VTrue, VVec
+from .frontend import BOOL, NAT, Node, Type
 from .lir import dim, shape
 
 
@@ -30,12 +30,21 @@ class FiniteMap:
 
 
 def _guard(ty: Type) -> None:
-    if dim(ty) > 1 << 24:
+    if ty != NAT and dim(ty) > 1 << 24:
         raise RumError(
             "R0402",
             f"explicit encoding of {ty} exceeds 2^24 elements",
             hint="Use a factored compiled module instead.",
         )
+
+
+def _join(a: Tensor, b: Tensor, ty: Type) -> Tensor:
+    if ty == NAT:
+        length = max(a.shape[-1], b.shape[-1])
+        return torch.nn.functional.pad(
+            a, (0, length - a.shape[-1])
+        ) + torch.nn.functional.pad(b, (0, length - b.shape[-1]))
+    return a + b
 
 
 def _interpret(node: Node, bindings: dict[int, Tensor], anchor: Tensor) -> Tensor:
@@ -45,14 +54,40 @@ def _interpret(node: Node, bindings: dict[int, Tensor], anchor: Tensor) -> Tenso
         return bindings[node.binder]
     if node.kind in ("True", "False"):
         return anchor.new_tensor([1, 0] if node.kind == "True" else [0, 1])
+    if node.kind in ("Numeral", "Zero"):
+        return encode(
+            VNat(int(node.name or "0")), NAT, device=anchor.device, dtype=anchor.dtype
+        )
+    if node.kind == "Succ":
+        return torch.nn.functional.pad(
+            _interpret(node.children[0], bindings, anchor), (1, 0)
+        )
+    if node.kind == "Iter":
+        count, base, step = node.children
+        assert node.binder is not None
+        weights = _interpret(count, bindings, anchor)
+        state = _interpret(base, bindings, anchor)
+        total = weights[0] * state
+        for k in range(1, weights.shape[0]):
+            state = _interpret(step, {node.binder: state}, anchor)
+            total = _join(total, weights[k] * state, node.ty)
+        return total
     if node.kind == "If":
         c, t, f = node.children
         selector = _interpret(c, bindings, anchor)
-        return selector[0] * _interpret(t, bindings, anchor) + selector[1] * _interpret(
-            f, bindings, anchor
+        return _join(
+            selector[0] * _interpret(t, bindings, anchor),
+            selector[1] * _interpret(f, bindings, anchor),
+            node.ty,
         )
     if node.kind == "App":
         fn, arg = node.children
+        if fn.kind == "Fun" and fn.binder is not None:
+            return _interpret(
+                fn.children[0],
+                {**bindings, fn.binder: _interpret(arg, bindings, anchor)},
+                anchor,
+            )
         result = (
             _interpret(fn, bindings, anchor)
             @ _interpret(arg, bindings, anchor).flatten()
@@ -79,6 +114,16 @@ def encode(
 ) -> Tensor:
     anchor = target(device, dtype)
     _guard(ty)
+    if ty == NAT and isinstance(v, VNat):
+        if v.n + 1 > 1 << 24:
+            raise RumError(
+                "R0402",
+                f"explicit encoding of Nat {v.n} exceeds 2^24 elements",
+                hint="Use a factored compiled module instead.",
+            )
+        return (torch.arange(v.n + 1, device=anchor.device) == v.n).to(
+            dtype=anchor.dtype
+        )
     if ty == BOOL and isinstance(v, (VTrue, VFalse)):
         return anchor.new_tensor([1, 0] if isinstance(v, VTrue) else [0, 1])
     if isinstance(v, VVec) and ty.kind == "Vec" and len(v.data) == ty.size:
@@ -93,6 +138,8 @@ def encode(
                 if isinstance(x, VClosure)
                 else Type("Vec", size=len(x.data))
                 if isinstance(x, VVec)
+                else NAT
+                if isinstance(x, VNat)
                 else BOOL,
                 device=device,
                 dtype=dtype,
@@ -107,6 +154,19 @@ def decode(t: Tensor, ty: Type, *, atol: float = 0.0) -> Value | FiniteMap:
     if not isfinite(atol) or atol < 0:
         raise RumEvalError(f"invalid decoding tolerance {atol}")
     validate_pair(t.device, t.dtype)
+    if ty == NAT:
+        if t.ndim != 1 or t.shape[0] < 1:
+            raise RumShapeError(
+                f"decoding Nat expected one nonempty axis, found {tuple(t.shape)}"
+            )
+        # Exactly one basis must match (including with a large tolerance).
+        near_one = (t - 1).abs() <= atol
+        far_zero = ~(t.abs() <= atol)
+        mismatches = int(far_zero.sum().item())
+        candidates = near_one & (far_zero if mismatches else ~far_zero)
+        if mismatches > 1 or int(candidates.sum().item()) != 1:
+            raise RumEvalError("expected exactly one matching Nat basis value")
+        return VNat(int(candidates.to(torch.int64).argmax().item()))
     if tuple(t.shape) != shape(ty):
         raise RumShapeError(
             f"decoding {ty} expected {shape(ty)}, found {tuple(t.shape)}"

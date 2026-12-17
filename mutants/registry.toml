@@ -96,3 +96,38 @@ killed_by = "tests/test_conditional_properties.py::test_generated_conditional_pr
 target = "python/rumc/_materialize.py"
 patch = "if-precision.patch"
 description = "Downcast the conditional coefficients to float32"
+
+[[mutant]]
+id = "succ-truncates"
+killed_by = "tests/test_naturals_runtime.py::test_shift_full_support"
+target = "python/rumc/_materialize.py"
+patch = "succ-truncates.patch"
+description = "Drop the final coordinate after successor shifts the input"
+
+[[mutant]]
+id = "iter-omits-zero"
+killed_by = "tests/test_naturals_runtime.py::test_iteration_zero_term"
+target = "python/rumc/_materialize.py"
+patch = "iter-omits-zero.patch"
+description = "Start the iteration sum at k=1 and omit the zeroth term"
+
+[[mutant]]
+id = "nat-add-unpadded"
+killed_by = "tests/test_naturals_runtime.py::test_shift_region_padding"
+target = "python/rumc/_materialize.py"
+patch = "nat-add-unpadded.patch"
+description = "Add only the overlapping support instead of padding the shorter Nat"
+
+[[mutant]]
+id = "nat-decode-first-ten"
+killed_by = "tests/test_naturals_runtime.py::test_nat_full_decoder"
+target = "python/rumc/_encode.py"
+patch = "nat-decode-first-ten.patch"
+description = "Decode the index using only the first ten coordinates"
+
+[[mutant]]
+id = "iter-detaches-state"
+killed_by = "tests/test_naturals_runtime.py::test_iteration_state_gradients"
+target = "python/rumc/_materialize.py"
+patch = "iter-detaches-state.patch"
+description = "Detach each nonzero iteration state from its weighted term"

@@ -1,0 +1,3 @@
+def odd : Nat -> Bool =
+  fun n: Nat.
+    iter n { zero => false ; succ bit => if bit then false else true }

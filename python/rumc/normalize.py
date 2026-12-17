@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from .errors import RumError
 from .frontend import (
     BOOL,
+    NAT,
     IrViolation,
     Node,
     Type,
@@ -70,6 +71,8 @@ def _too_large(ty: Type, limit: int) -> bool:
     size = 1
     while pending:
         current = pending.pop()
+        if current == NAT:
+            return True
         if current.arg is not None and current.result is not None:
             pending.extend((current.arg, current.result))
         else:
@@ -103,10 +106,11 @@ def normalize(
             continue
         nodes[node.id] = node
         pending.extend(reversed(node.children))
-        if node.kind == "Fun" and node.binder is not None and node.name:
+        if node.kind in ("Fun", "Iter") and node.binder is not None and node.name:
             names[node.binder] = node.name
-            assert node.ty.arg is not None
-            binder_types[node.binder] = node.ty.arg
+            param_ty = node.ty.arg if node.kind == "Fun" else node.ty
+            assert param_ty is not None
+            binder_types[node.binder] = param_ty
             reserved.add(node.name)
 
     def new_name(binder: int) -> str:
@@ -166,7 +170,7 @@ def normalize(
             ty,
             binder,
             tuple(child.id for child in children),
-            site.id if kind in ("App", "If") else None,
+            site.id if kind in ("App", "If", "Succ", "Iter", "Numeral") else None,
         )
         if key in arena:
             return arena[key]
@@ -178,6 +182,17 @@ def normalize(
             if binder not in body.ctx or ty.result != body.ty:
                 raise IrViolation(site, "invalid normalized binder")
             ctx = tuple(k for k in body.ctx if k != binder)
+        elif kind == "Succ":
+            ctx = children[0].ctx
+        elif kind == "Iter":
+            count, base, step = children
+            if (
+                binder is None
+                or step.ctx != (binder,)
+                or not set(count.ctx).isdisjoint(base.ctx)
+            ):
+                raise IrViolation(site, "invalid normalized iteration")
+            ctx = tuple(sorted((*count.ctx, *base.ctx)))
         elif kind in ("App", "If"):
             left, right = children[:2]
             if kind == "If":
@@ -203,7 +218,11 @@ def normalize(
             contexts.setdefault(ctx, ctx),
             site.span,
             binder,
-            names[binder] if binder is not None else None,
+            names[binder]
+            if binder is not None
+            else site.name
+            if kind == "Numeral"
+            else None,
             children,
         )
         next_id += 1
@@ -227,14 +246,15 @@ def normalize(
                 values.append(env[0][1])
                 continue
             binder = n.binder
-            if n.kind == "Fun" and env:
+            if n.kind in ("Fun", "Iter") and env:
                 # Different substitutions can leave two variants of the same
                 # closure reachable. Each must have a unique lexical binder.
-                if binder is None or n.ty.arg is None:
-                    raise IrViolation(n, "missing lambda binder")
+                param_ty = n.ty.arg if n.kind == "Fun" else n.ty
+                if binder is None or param_ty is None:
+                    raise IrViolation(n, "missing binder")
                 names[fresh] = new_name(fresh)
-                binder_types[fresh] = n.ty.arg
-                param = emit(n, "Var", n.ty.arg, binder=fresh)
+                binder_types[fresh] = param_ty
+                param = emit(n, "Var", param_ty, binder=fresh)
                 env = (*env, (binder, param))
                 binder = fresh
                 fresh += 1
@@ -260,7 +280,11 @@ def normalize(
             beta = fn.kind == "Fun" and fn.binder is not None
             commute = fn.kind == "If" and _too_large(fn.ty, max_dense_elems)
             tasks.append(_RememberApp(pair, site, fn, arg, beta or commute))
-            if (beta or commute) and arg.kind in ("App", "If") and arg.ty.kind != "Fun":
+            if (
+                (beta or commute)
+                and arg.kind in ("App", "If", "Succ", "Iter")
+                and arg.ty.kind != "Fun"
+            ):
                 shared.add(arg.id)
             if fn.kind == "Fun" and fn.binder is not None:
                 spend(site)
