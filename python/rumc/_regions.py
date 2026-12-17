@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Generator
 from dataclasses import dataclass, replace
 from itertools import product
@@ -39,46 +40,62 @@ def _key(node: Node) -> int:
 
 
 def _must(
-    root: Node, env: dict[int, _Value], shared: frozenset[int]
+    root: Node,
+    env: dict[int, _Value],
+    shared: frozenset[int],
+    applications: int,
 ) -> dict[int, Node]:
-    """First-order DAG computations needed on *every* execution path."""
-    memo: dict[int, dict[int, Node]] = {}
+    """First-order DAG computations needed on every path through the branch.
 
-    todo = [(root, False)]
+    Lowering feeds pending arguments through a conditional and directly into
+    its branch lambdas. A computation underneath one of those lambdas can be
+    shared here, but only if it does not depend on that lambda's local.
+    """
+    memo: dict[tuple[int, int], dict[int, Node]] = {}
+    todo = [(root, applications, False)]
     while todo:
-        n, done = todo.pop()
+        n, pending, done = todo.pop()
         key = _key(n)
-        if key in memo:
+        judgment = (key, pending)
+        if judgment in memo:
             continue
-        # Neither a lambda nor the step region executes in this lexical scope.
-        children = (
-            ()
-            if key in env or n.kind == "Fun"
-            else n.children[:2]
-            if n.kind == "Iter"
-            else n.children
-        )
+        if key in env:
+            children: tuple[tuple[Node, int], ...] = ()
+        elif n.kind == "Fun":
+            children = ((n.children[0], pending - 1),) if pending else ()
+        elif n.kind == "If":
+            cond, yes, no = n.children
+            children = ((cond, 0), (yes, pending), (no, pending))
+        else:
+            # The step graph executes in a separate lexical region.
+            children = tuple(
+                (child, 0)
+                for child in (n.children[:2] if n.kind == "Iter" else n.children)
+            )
         if not done and children:
-            todo.append((n, True))
-            todo.extend((child, False) for child in reversed(children))
+            todo.append((n, pending, True))
+            todo.extend((child, args, False) for child, args in reversed(children))
             continue
         nodes: dict[int, Node] = {}
         if n.kind == "If" and children:
-            c, t, f = children
-            nodes.update(memo[_key(c)])
-            right = memo[_key(f)]
-            nodes.update({k: v for k, v in memo[_key(t)].items() if k in right})
+            cond, yes, no = n.children
+            nodes.update(memo[(_key(cond), 0)])
+            right = memo[(_key(no), pending)]
+            left = memo[(_key(yes), pending)]
+            nodes.update({k: v for k, v in left.items() if k in right})
         else:
-            for child in children:
-                nodes.update(memo[_key(child)])
+            for child, args in children:
+                nodes.update(memo[(_key(child), args)])
+        if n.kind == "Fun":
+            nodes = {k: v for k, v in nodes.items() if n.binder not in v.ctx}
         if (
             n.ty.kind != "Fun"
             and n.kind not in ("True", "False", "Var", "Zero", "Numeral")
             and (n.ctx or n.id in shared)
         ):
             nodes[key] = n
-        memo[key] = nodes
-    return memo[_key(root)]
+        memo[judgment] = nodes
+    return memo[(_key(root), applications)]
 
 
 def _captures(node: Node, env: dict[int, _Value]) -> list[int]:
@@ -103,11 +120,18 @@ def _captures(node: Node, env: dict[int, _Value]) -> list[int]:
     return list(keys)
 
 
+@dataclass(frozen=True)
+class _Projection:
+    coords: tuple[int, ...]
+    support: int = 0  # Zero for types other than Nat.
+
+
+_ProjectionEnv = dict[int, _Projection]
+
+
 def _basis_step(
-    n: Node, env: dict[int, tuple[int, ...]], budget: _Budget
-) -> Generator[
-    tuple[Node, dict[int, tuple[int, ...]]], tuple[int, ...], tuple[int, ...]
-]:
+    n: Node, env: _ProjectionEnv, budget: _Budget
+) -> Generator[tuple[Node, _ProjectionEnv], _Projection, _Projection]:
     budget.basis_step()
     if _key(n) in env:
         return env[_key(n)]
@@ -115,66 +139,85 @@ def _basis_step(
         assert n.binder is not None
         return env[n.binder]
     if n.kind in ("True", "False"):
-        return (0 if n.kind == "True" else 1,)
+        return _Projection((0 if n.kind == "True" else 1,))
     if n.kind in ("Zero", "Numeral"):
         index = int(n.name or "0")
         budget.check_support(index + 1)
-        return (index,)
+        return _Projection((index,), index + 1)
     if n.kind == "Succ":
-        positions = yield (n.children[0], env)
-        if positions:
-            budget.check_support(max(positions) + 2)
-        return tuple(i + 1 for i in positions)
+        x = yield (n.children[0], env)
+        budget.check_support(x.support + 1)
+        return _Projection(tuple(i + 1 for i in x.coords), x.support + 1)
     if n.kind == "Iter":
         count, base, step = n.children
         assert n.binder is not None
-        if n.ty.kind == "Fun":
-            dim(n.ty)  # An infinite iteration state cannot cross the region.
-        indices = yield (count, env)
-        initial = yield (base, env)
-        output: list[int] = []
-        for index in indices:
-            budget.check_support(index + 1)
-            state = initial
-            for _ in range(index):
+        weights = yield (count, env)
+        state = yield (base, env)
+        used = Counter(weights.coords)
+        out: list[int] = []
+        longest = 0
+        # A zero weight hides coefficients, not the shape of an evaluated
+        # state. Only skip unused tails when the state and step are finite.
+        horizon = (
+            weights.support
+            if n.ty == NAT or budget.has_nat(step)
+            else max(used, default=-1) + 1
+        )
+        for index in range(horizon):
+            longest = max(longest, state.support)
+            if used[index]:
+                budget.basis_step(used[index] * len(state.coords))
+                out.extend(state.coords * used[index])
+            if index + 1 < horizon:
                 state = yield (step, {n.binder: state})
-            budget.basis_step(len(state))
-            output.extend(state)
-        return tuple(output)
+        return _Projection(tuple(out), longest if n.ty == NAT else 0)
     if n.kind == "If":
         cond, yes, no = n.children
-        axes = yield (cond, env)
+        axes = (yield (cond, env)).coords
         out: list[int] = []
+        if budget.has_nat(yes) or budget.has_nat(no):
+            # Runtime evaluates both region bodies. Propagate their lengths
+            # even when a basis selector gives one branch zero weight.
+            left = yield (yes, env)
+            right = yield (no, env)
+            for i in axes:
+                out.extend((left if i == 0 else right).coords)
+            return _Projection(tuple(out), max(left.support, right.support))
         for i in axes:
-            out.extend((yield (yes if i == 0 else no, env)))
-        return tuple(out)
+            out.extend((yield (yes if i == 0 else no, env)).coords)
+        return _Projection(tuple(out))
     if n.kind == "App":
         fn, arg = n.children
         cols = dim(arg.ty)
-        xs = yield (arg, env)
-        if not xs:
-            return ()
-        matrix = yield (fn, env)
+        xs = (yield (arg, env)).coords
+        if not xs and not budget.has_nat(fn):
+            return _Projection(())
+        matrix = (yield (fn, env)).coords
         budget.basis_step(len(matrix) * len(xs))
-        return tuple(row // cols for row in matrix for x in xs if row % cols == x)
+        return _Projection(
+            tuple(row // cols for row in matrix for x in xs if row % cols == x)
+        )
     assert n.ty.arg is not None and n.binder is not None
     if not dim(n.ty):
-        return ()
+        return _Projection(())
     cols = dim(n.ty.arg)
     budget.basis_step(cols)
     entries: list[int] = []
     for j in range(cols):
-        rows = yield (n.children[0], {**env, n.binder: (j,)})
-        entries.extend(i * cols + j for i in rows)
-    return tuple(entries)
+        rows = yield (n.children[0], {**env, n.binder: _Projection((j,))})
+        entries.extend(i * cols + j for i in rows.coords)
+    return _Projection(tuple(entries))
 
 
 def _coords(
     n: Node, env: dict[int, tuple[int, ...]], budget: _Budget
 ) -> tuple[int, ...]:
-    """Evaluate only nonzero entries, without a Python recursion limit."""
-    stack = [_basis_step(n, env, budget)]
-    value: tuple[int, ...] | None = None
+    """Evaluate projected coordinates and validate Nat supports via a work stack."""
+    # External projection inputs are finite; any Nat state transfer is
+    # internal to the evaluator and carries its own support above.
+    bindings = {key: _Projection(coords) for key, coords in env.items()}
+    stack = [_basis_step(n, bindings, budget)]
+    value: _Projection | None = None
     while stack:
         try:
             task = stack[-1]
@@ -185,8 +228,8 @@ def _coords(
         else:
             stack.append(_basis_step(node, bindings, budget))
             value = None
-    assert isinstance(value, tuple)
-    return value
+    assert isinstance(value, _Projection)
+    return value.coords
 
 
 class _Budget:
@@ -206,7 +249,32 @@ class _Budget:
         self.used = 0
         self.basis_ops = 0
         self.dense_buffers = 0
+        self.power_elems = 0
+        self.power_ops = 0
         self.buffers: list[Buffer] = []
+        self._nat: dict[int, bool] = {}
+        self.has_nat(root)
+
+    def has_nat(self, root: Node) -> bool:
+        """Find Nat work, validating literal and iteration boundaries once."""
+        todo = [(root, False)]
+        while todo:
+            node, done = todo.pop()
+            key = _key(node)
+            if key in self._nat:
+                continue
+            if node.children and not done:
+                todo.append((node, True))
+                todo.extend((c, False) for c in reversed(node.children))
+                continue
+            if node.kind in ("Zero", "Numeral"):
+                self.check_support(int(node.name or "0") + 1)
+            if node.kind == "Iter" and node.ty.kind == "Fun":
+                dim(node.ty)  # Its state passes between explicit invocations.
+            self._nat[key] = node.ty == NAT or any(
+                self._nat[_key(c)] for c in node.children
+            )
+        return self._nat[_key(root)]
 
     def check_support(self, length: int) -> None:
         if length > self.max_nat_support:
@@ -536,11 +604,13 @@ class _Scope:
             cond, left, right = n.children
             selector = yield (self, cond, env, ())
             # Outermost shared subexpressions first, skipping their children.
-            shared = _must(right, env, self.budget.shared)
+            shared = _must(right, env, self.budget.shared, len(pending))
             captures = dict(env)
             covered: set[int] = set()
             descendants: set[int] = set()
-            for k, node in reversed(_must(left, env, self.budget.shared).items()):
+            for k, node in reversed(
+                _must(left, env, self.budget.shared, len(pending)).items()
+            ):
                 if (
                     k in shared
                     and k not in env

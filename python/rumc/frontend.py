@@ -195,7 +195,7 @@ _WORDS = frozenset(
         "iter",
     ]
 )
-_LEX = re.compile(r"\s+|#[^\r\n]*|->|=>|[a-zA-Z_][a-zA-Z_0-9]*|[0-9][a-zA-Z_0-9]*|.")
+_LEX = re.compile(r"\s+|#[^\r\n]*|->|=>|[a-zA-Z_][a-zA-Z_0-9]*|\d\w*|.")
 
 
 def _tokens(source: str, filename: str) -> Iterator[_Token]:
@@ -215,10 +215,10 @@ def _tokens(source: str, filename: str) -> Iterator[_Token]:
         offset = end
         if word.isspace() or word.startswith("#"):
             continue
-        if word[0] in "0123456789":
-            if not word.isdecimal():
+        if word[0].isdigit():
+            if not word.isascii() or not word.isdecimal():
                 raise Diagnostic(
-                    "R0004", "malformed numeral", span, "Use decimal digits only."
+                    "R0004", "malformed numeral", span, "Use ASCII digits 0 to 9."
                 )
             digits = word.lstrip("0")
             if (len(digits), digits) > (10, "4294967295"):

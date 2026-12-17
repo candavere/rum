@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from dataclasses import dataclass
 from math import isfinite
 
@@ -47,66 +48,155 @@ def _join(a: Tensor, b: Tensor, ty: Type) -> Tensor:
     return a + b
 
 
-def _interpret(node: Node, bindings: dict[int, Tensor], anchor: Tensor) -> Tensor:
-    _guard(node.ty)
-    if node.kind == "Var":
-        assert node.binder is not None
-        return bindings[node.binder]
-    if node.kind in ("True", "False"):
-        return anchor.new_tensor([1, 0] if node.kind == "True" else [0, 1])
-    if node.kind in ("Numeral", "Zero"):
-        return encode(
-            VNat(int(node.name or "0")), NAT, device=anchor.device, dtype=anchor.dtype
-        )
-    if node.kind == "Succ":
-        return torch.nn.functional.pad(
-            _interpret(node.children[0], bindings, anchor), (1, 0)
-        )
-    if node.kind == "Iter":
-        count, base, step = node.children
-        assert node.binder is not None
-        weights = _interpret(count, bindings, anchor)
-        state = _interpret(base, bindings, anchor)
-        total = weights[0] * state
-        for k in range(1, weights.shape[0]):
-            state = _interpret(step, {node.binder: state}, anchor)
-            total = _join(total, weights[k] * state, node.ty)
-        return total
-    if node.kind == "If":
-        c, t, f = node.children
-        selector = _interpret(c, bindings, anchor)
-        return _join(
-            selector[0] * _interpret(t, bindings, anchor),
-            selector[1] * _interpret(f, bindings, anchor),
-            node.ty,
-        )
+@dataclass
+class _Deferred:
+    node: Node
+    bindings: dict[int, _Binding]
+    tensor: Tensor | None = None
+
+
+_Binding = Tensor | _Deferred
+_Request = tuple[Node, dict[int, _Binding], tuple[_Deferred, ...]]
+
+
+def _visit(
+    node: Node,
+    bindings: dict[int, _Binding],
+    pending: tuple[_Deferred, ...],
+    anchor: Tensor,
+) -> Generator[_Request, Tensor, Tensor]:
+    result_ty = node.ty
+    for _ in pending:
+        assert result_ty.result is not None
+        result_ty = result_ty.result
+    _guard(result_ty)
+
     if node.kind == "App":
         fn, arg = node.children
-        if fn.kind == "Fun" and fn.binder is not None:
-            return _interpret(
-                fn.children[0],
-                {**bindings, fn.binder: _interpret(arg, bindings, anchor)},
-                anchor,
+        # Carry arguments through the application spine before asking for
+        # any matrix. A conditional over infinite arrows is only callable.
+        return (yield fn, bindings, (_Deferred(arg, bindings), *pending))
+    if node.kind == "Var":
+        assert node.binder is not None
+        binding = bindings[node.binder]
+        if isinstance(binding, _Deferred):
+            if pending:
+                return (yield binding.node, binding.bindings, pending)
+            if binding.tensor is None:
+                binding.tensor = yield binding.node, binding.bindings, ()
+            return binding.tensor
+        value = binding
+    elif node.kind in ("True", "False"):
+        value = anchor.new_tensor([1, 0] if node.kind == "True" else [0, 1])
+    elif node.kind in ("Numeral", "Zero"):
+        value = encode(
+            VNat(int(node.name or "0")), NAT, device=anchor.device, dtype=anchor.dtype
+        )
+    elif node.kind == "Succ":
+        operand = yield node.children[0], bindings, ()
+        _guard_nat_size(operand.shape[-1] + 1)
+        value = torch.nn.functional.pad(operand, (1, 0))
+    elif node.kind == "Iter":
+        count, base, step = node.children
+        assert node.binder is not None
+        _guard(node.ty)  # An iteration state must be materializable.
+        weights = yield count, bindings, ()
+        state = yield base, bindings, ()
+        total = weights[0] * state
+        for k in range(1, weights.shape[0]):
+            state = yield step, {node.binder: state}, ()
+            total = _join(total, weights[k] * state, node.ty)
+        value = total
+    elif node.kind == "If":
+        c, t, f = node.children
+        selector = yield c, bindings, ()
+        yes = yield t, bindings, pending
+        no = yield f, bindings, pending
+        return _join(selector[0] * yes, selector[1] * no, result_ty)
+    else:
+        assert (
+            node.kind == "Fun" and node.ty.arg is not None and node.binder is not None
+        )
+        if pending:
+            return (
+                yield (
+                    node.children[0],
+                    {**bindings, node.binder: pending[0]},
+                    pending[1:],
+                )
             )
-        result = (
-            _interpret(fn, bindings, anchor)
-            @ _interpret(arg, bindings, anchor).flatten()
+        domain = node.ty.arg
+        if not dim(node.ty):
+            return anchor.new_empty(shape(node.ty))
+        columns: list[Tensor] = []
+        indices = torch.arange(dim(domain), device=anchor.device)
+        for k in range(dim(domain)):
+            coordinate = (indices == k).to(anchor.dtype).reshape(shape(domain))
+            result = yield node.children[0], {**bindings, node.binder: coordinate}, ()
+            columns.append(result.flatten())
+        return torch.stack(columns, dim=1)
+
+    ty = node.ty
+    for arg in pending:
+        assert ty.result is not None
+        if arg.tensor is None:
+            arg.tensor = yield arg.node, arg.bindings, ()
+        ty = ty.result
+        value = (value @ arg.tensor.flatten()).reshape(shape(ty))
+    return value
+
+
+def _interpret(root: Node, scope: dict[int, _Binding], anchor: Tensor) -> Tensor:
+    # Keep lexical continuations off the Python call stack.
+    stack = [_visit(root, scope, (), anchor)]
+    value: Tensor | None = None
+    while stack:
+        term = stack[-1]
+        try:
+            request = next(term) if value is None else term.send(value)
+        except StopIteration as done:
+            value = done.value
+            stack.pop()
+        else:
+            stack.append(_visit(*request, anchor))
+            value = None
+    assert value is not None
+    return value
+
+
+def _guard_nat_size(size: int) -> None:
+    if size > 1 << 24:
+        raise RumError(
+            "R0402",
+            f"explicit encoding of Nat needs {size} coordinates, budget is 2^24",
+            hint="Use a factored compiled module instead.",
         )
-        return result.reshape(shape(node.ty))
-    assert node.kind == "Fun" and node.ty.arg is not None and node.binder is not None
-    if not dim(node.ty):
-        return anchor.new_empty(shape(node.ty))
-    domain = node.ty.arg
-    columns: list[Tensor] = []
-    indices = torch.arange(dim(domain), device=anchor.device)
-    for k in range(dim(domain)):
-        coordinate = (indices == k).to(anchor.dtype).reshape(shape(domain))
-        columns.append(
-            _interpret(
-                node.children[0], {**bindings, node.binder: coordinate}, anchor
-            ).flatten()
-        )
-    return torch.stack(columns, dim=1) if columns else anchor.new_empty(shape(node.ty))
+
+
+def _capture(root: VClosure, anchor: Tensor) -> dict[int, _Binding]:
+    # Captured source closures are also invoked abstractly, not eagerly
+    # encoded as matrices. Keep nesting off the call stack for them too.
+    env: dict[int, _Binding] = {}
+    work = [(root, env)]
+    while work:
+        closure, bindings = work.pop()
+        for i, value in closure.captured:
+            if isinstance(value, VClosure):
+                children: dict[int, _Binding] = {}
+                bindings[i] = _Deferred(value.fn, children)
+                work.append((value, children))
+            else:
+                ty = (
+                    Type("Vec", size=len(value.data))
+                    if isinstance(value, VVec)
+                    else NAT
+                    if isinstance(value, VNat)
+                    else BOOL
+                )
+                bindings[i] = encode(
+                    value, ty, device=anchor.device, dtype=anchor.dtype
+                )
+    return env
 
 
 def encode(
@@ -115,12 +205,7 @@ def encode(
     anchor = target(device, dtype)
     _guard(ty)
     if ty == NAT and isinstance(v, VNat):
-        if v.n + 1 > 1 << 24:
-            raise RumError(
-                "R0402",
-                f"explicit encoding of Nat {v.n} exceeds 2^24 elements",
-                hint="Use a factored compiled module instead.",
-            )
+        _guard_nat_size(v.n + 1)
         return (torch.arange(v.n + 1, device=anchor.device) == v.n).to(
             dtype=anchor.dtype
         )
@@ -131,22 +216,7 @@ def encode(
     if isinstance(v, FiniteMap) and v.ty == ty and tuple(v.matrix.shape) == shape(ty):
         return v.matrix.to(device=device, dtype=dtype).clone()
     if isinstance(v, VClosure) and v.fn.ty == ty:
-        env = {
-            k: encode(
-                x,
-                x.fn.ty
-                if isinstance(x, VClosure)
-                else Type("Vec", size=len(x.data))
-                if isinstance(x, VVec)
-                else NAT
-                if isinstance(x, VNat)
-                else BOOL,
-                device=device,
-                dtype=dtype,
-            )
-            for k, x in v.captured
-        }
-        return _interpret(v.fn, env, anchor)
+        return _interpret(v.fn, _capture(v, anchor), anchor)
     raise RumEvalError(f"cannot encode {type(v).__name__} as {ty}")
 
 

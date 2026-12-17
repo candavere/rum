@@ -21,6 +21,25 @@ _Matrix = tuple[_Coords, ...]
 
 
 def with_powers(op: Op, n: Node, scope: RegionScope) -> Op:
+    budget = scope.budget
+    if budget.power_ops >= budget.ops:
+        return op
+    mandatory = budget.basis_ops
+    budget.basis_ops = budget.power_ops
+    try:
+        return _try_powers(op, n, scope)
+    except RumError as error:
+        if error.code != "R0405":
+            raise
+        # Optional coordinate work cannot cause an otherwise valid program
+        # to fail its plan budget; use the body that was already lowered.
+        return op
+    finally:
+        budget.power_ops = budget.basis_ops
+        budget.basis_ops = mandatory
+
+
+def _try_powers(op: Op, n: Node, scope: RegionScope) -> Op:
     """Store I, M, ..., M^(r-1) when M^r repeats an earlier power.
 
     Columns are sparse tuples, so closure composition is exact integer
@@ -32,7 +51,10 @@ def with_powers(op: Op, n: Node, scope: RegionScope) -> Op:
     budget = scope.budget
     size = prod(op.shape)
     _, _, body = n.children
-    if not size or size * size > budget.dense - budget.dense_buffers:
+    if (
+        not size
+        or size * size > budget.dense - budget.dense_buffers - budget.power_elems
+    ):
         return op
     if n.binder is None or set(body.ctx) != {n.binder}:
         return op
@@ -67,7 +89,8 @@ def with_powers(op: Op, n: Node, scope: RegionScope) -> Op:
     while current not in powers:
         count = len(powers) + 1
         if (
-            count * size * size > budget.dense - budget.dense_buffers
+            count * size * size
+            > budget.dense - budget.dense_buffers - budget.power_elems
             or count > budget.max_nat_support
         ):
             return op
@@ -82,7 +105,7 @@ def with_powers(op: Op, n: Node, scope: RegionScope) -> Op:
             following.append(tuple(sorted(r for i in rows for r in step[i])))
         current = tuple(following)
     name = f"powers_{len(budget.buffers)}"
-    budget.dense_buffers += len(powers) * size * size
+    budget.power_elems += len(powers) * size * size
     budget.buffers.append(
         Buffer(name, (len(powers), size, size), tuple(sorted(entries)))
     )
@@ -94,6 +117,50 @@ class _Fact:
     # None means a runtime input determines this length or coefficient.
     length: int | None = None
     coords: _Coords | None = None
+
+
+def _fit_powers(raw: Layout, dense: int) -> Layout:
+    # Required constant storage takes precedence regardless of lexical order.
+    # Optional tables are whole buffers, so no indexes need rewriting.
+    spare = dense - sum(
+        prod(b.shape) for b in raw.buffers if not b.name.startswith("powers_")
+    )
+    omit: set[str] = set()
+    for b in raw.buffers:
+        if b.name.startswith("powers_"):
+            size = prod(b.shape)
+            if size > spare:
+                omit.add(b.name)
+            else:
+                spare -= size
+    if not omit:
+        return raw
+    scopes = [raw.plan]
+    for scope in scopes:
+        scopes.extend(b.plan for q in scope for b in q.branches)
+    remapped: dict[int, tuple[Op, ...]] = {}
+    for scope in reversed(scopes):
+        remapped[id(scope)] = tuple(
+            replace(q, buf="", cycle=-1)
+            if q.tag == "Unfold" and q.buf in omit
+            else replace(
+                q,
+                branches=tuple(
+                    replace(b, plan=remapped[id(b.plan)]) for b in q.branches
+                ),
+            )
+            if q.branches
+            else q
+            for q in scope
+        )
+    result = replace(
+        raw,
+        plan=remapped[id(raw.plan)],
+        buffers=tuple(b for b in raw.buffers if b.name not in omit),
+    )
+    result = replace(result, hash=blake3(canonical(result)).hexdigest())
+    verify_lir(result)
+    return result
 
 
 def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
@@ -114,6 +181,8 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
     else:
         return raw
 
+    raw = _fit_powers(raw, dense)
+
     # A linked graph needs separate purity evidence. The current verifier
     # rejects holes; this pass must not silently evaluate one if called alone.
     scopes = [raw.plan]
@@ -126,15 +195,21 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
     stored = {b.name: b for b in raw.buffers}
     folds: dict[int, _Coords] = {}
     work = 0
+    attempts = 0
 
     def inspect(
-        plan: tuple[Op, ...], params: tuple[_Fact, ...]
-    ) -> Generator[tuple[tuple[Op, ...], tuple[_Fact, ...]], _Fact, _Fact]:
-        nonlocal work
+        plan: tuple[Op, ...], params: tuple[_Fact, ...], optional: bool = False
+    ) -> Generator[tuple[tuple[Op, ...], tuple[_Fact, ...], bool], _Fact, _Fact]:
+        nonlocal work, attempts
         facts: list[_Fact] = []
         closed: list[bool] = []
         for op in plan:
-            work += 1
+            if optional:
+                attempts += 1
+                if attempts > max_ops:
+                    return _Fact()
+            else:
+                work += 1
             if work > max_ops * 4:
                 raise RumError(
                     "R0405",
@@ -161,6 +236,13 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
                     x.length + 1 if x.length is not None else None,
                     tuple(i + 1 for i in x.coords) if x.coords is not None else None,
                 )
+            elif op.tag == "Add":
+                x, y = args
+                f = _Fact(
+                    max(x.length, y.length)
+                    if x.length is not None and y.length is not None
+                    else None,
+                )
             elif op.tag in ("Reshape", "Output"):
                 f = args[0]
             elif op.tag == "Einsum":
@@ -177,8 +259,8 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
                             )
                         )
             elif op.tag == "IfRegion":
-                yes = yield op.branches[0].plan, tuple(args[1:])
-                no = yield op.branches[1].plan, tuple(args[1:])
+                yes = yield op.branches[0].plan, tuple(args[1:]), optional
+                no = yield op.branches[1].plan, tuple(args[1:]), optional
                 selected = args[0].coords
                 f = _Fact(
                     max(yes.length, no.length)
@@ -191,7 +273,7 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
                     else None,
                 )
             elif op.tag == "LambdaRegion":
-                yield op.branches[0].plan, (*args, _Fact())
+                yield op.branches[0].plan, (*args, _Fact()), optional
             elif op.tag == "Unfold":
                 count, initial = args
                 body = op.branches[0]
@@ -199,13 +281,13 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
                     if count.length is None or count.length == 1:
                         # Visit the graph even when the number of runtime
                         # invocations is unknown, to find closed subterms.
-                        yield body.plan, (_Fact(),)
+                        yield body.plan, (_Fact(),), optional
                     if count.length is not None:
                         state = initial
                         longest = state.length
                         chosen = state.coords if count.coords == (0,) else None
                         for k in range(1, count.length):
-                            state = yield body.plan, (state,)
+                            state = yield body.plan, (state,), optional
                             if state.length is None or longest is None:
                                 longest = None
                             else:
@@ -215,7 +297,7 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
                         f = _Fact(longest, chosen)
                 else:
                     # Shape of every finite state is independent of the count.
-                    yield body.plan, (_Fact(),)
+                    yield body.plan, (_Fact(),), optional
                     if (
                         op.buf
                         and count.coords is not None
@@ -243,7 +325,7 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
                     ):
                         f = initial
                         for _ in range(count.coords[0]):
-                            f = yield body.plan, (f,)
+                            f = yield body.plan, (f,), True
                             if f.coords is None:
                                 break
             if f.coords is not None and len(set(f.coords)) != len(f.coords):
@@ -280,6 +362,10 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
         else:
             stack.append(inspect(*task))
             result = None
+    if raw.output.ty == NAT and not raw.inputs:
+        if result is None or result.length is None:
+            raise RumError("IE0001", "unknown support for a closed Nat result")
+        raw = replace(raw, nat_output_support=result.length)
     if not folds:
         return raw
     # Prune only within the defining scope, remapping branch-local SSA

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import __version__, check, parse, pretty, verify_tir
-from .errors import RumError
+from .errors import RumError, RumShapeError
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -57,8 +57,9 @@ def _input(
     value = json.loads(text)
     if natural and type(value) is int:
         if not 0 <= value < 4096:
-            raise ValueError(
-                f"input {index}: Nat literal outside the default support budget"
+            raise RumShapeError(
+                f"slot {index} Nat input {value} is outside 0..4095",
+                "Use a nonnegative natural within the default support budget.",
             )
         return (torch.arange(value + 1, device=device) == value).to(dtype)
     if isinstance(value, bool) and not natural:

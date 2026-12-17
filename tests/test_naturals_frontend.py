@@ -75,6 +75,11 @@ def test_parse_nat_roundtrip(source):
         ("def f:Nat=iter 3{zero=>zero;succ y=>succ y", "R0002", ""),
         ("def f:Nat=4294967296", "R0003", "4294967296"),
         ("def f:Nat=23x", "R0004", "23x"),
+        ("def f:Nat=५", "R0004", "५"),
+        ("def f:Nat=005٥", "R0004", "005٥"),
+        ("def f:Nat=²", "R0004", "²"),
+        ("def f:Nat=１２3", "R0004", "１２3"),
+        ("def f:Vec[५]->Vec[1]=fun v:Vec[1].v", "R0004", "५"),
     ],
 )
 def test_nat_diagnostics(source, code, name):
@@ -98,6 +103,9 @@ def test_eval_unbounded_support():
     assert evaluate(check(PLUS), [VNat(250), VNat(300)]) == VNat(550)
     assert evaluate(check(NESTED)) == evaluate(normalize(check(NESTED))) == VNat(391)
     assert evaluate(check("def literal:Nat=4294967295")) == VNat(4294967295)
+    padded = "0" * 5000 + "4294967295"
+    assert evaluate(check(f"def literal:Nat={padded}")) == VNat(4294967295)
+    assert parse("def literal:Nat=000") == parse("def literal:Nat=0")
 
 
 def test_deep_successors_and_iterators():
@@ -189,3 +197,93 @@ def test_finite_closure_with_count_capture():
     torch.testing.assert_close(module(select_true, weights), expected)
     assert torch.autograd.gradcheck(module, (select_true, weights))
     assert torch.autograd.gradgradcheck(module, (select_true, weights))
+
+
+# Applying the conditional first to the Nat still leaves a Bool argument.
+# Lowering feeds that pending argument into each returned function.
+CURRIED_SHARE = (
+    "def p : Bool -> Nat -> Bool -> Bool = fun c:Bool. fun n:Nat. "
+    "(if c then fun a:Nat. fun x:Bool. iter a {zero=>x;succ y=>y} "
+    "else fun b:Nat. fun z:Bool. iter b {zero=>z;succ y=>if y then false else true}) "
+    "(succ n)"
+)
+
+
+@pytest.mark.parametrize("support", [1, 3, 6])
+def test_curried_conditional_uses_one_outer_shift(support):
+    import rumc
+    import torch
+
+    typed = check(CURRIED_SHARE)
+    dtype = torch.float64
+    model = rumc.compile(typed, dtype=dtype)
+    plan = model._layout.plan
+    assert [op.tag for op in plan] == [
+        "Input",
+        "Input",
+        "Input",
+        "Shift",
+        "IfRegion",
+        "Output",
+    ]
+    assert plan[3].args == (1,)
+    assert plan[4].args == (0, 3, 2)
+    assert sum(op.args.count(3) for op in plan) == 1
+    for branch in plan[4].branches:
+        assert [op.tag for op in branch.plan] == ["Param", "Param", "Unfold"]
+        assert [p.ty for p in branch.params] == [NAT, BOOL]
+        assert branch.plan[2].args == (0, 1)
+
+    basis = torch.eye(2, dtype=dtype)
+    counts = torch.eye(support, dtype=dtype)
+    values = (VTrue(), VFalse())
+    for choice, value in enumerate(values):
+        for coordinate, count in enumerate(counts):
+            for bit, input_value in enumerate(values):
+                result = model(basis[choice], count, basis[bit])
+                assert rumc.decode(result, BOOL) == evaluate(
+                    typed, (value, VNat(coordinate), input_value)
+                )
+
+    c = torch.tensor([0.4, -0.3], dtype=dtype, requires_grad=True)
+    n = torch.linspace(-0.3, 0.6, support, dtype=dtype).requires_grad_()
+    x = torch.tensor([0.25, -0.65], dtype=dtype, requires_grad=True)
+    expected = c[0] * n.sum() * x + c[1] * (
+        n[::2].sum() * x.flip(0) + n[1::2].sum() * x
+    )
+    torch.testing.assert_close(model(c, n, x), expected, rtol=1e-12, atol=1e-12)
+    assert torch.autograd.gradcheck(model, (c, n, x))
+    assert torch.autograd.gradgradcheck(model, (c, n, x))
+
+
+@pytest.mark.parametrize(
+    ("term", "code"),
+    [
+        ("5", "R0404"),
+        ("succ 3", "R0404"),
+        ("(iter 0 {zero=>fun n:Nat.n;succ h=>h}) zero", "R0403"),
+        ("iter (if true then 0 else 3) {zero=>1;succ n=>succ n}", "R0404"),
+        ("3", None),
+    ],
+)
+@pytest.mark.parametrize("higher_order", [False, True])
+def test_projected_nat_observes_eager_limits(term, code, higher_order):
+    import rumc
+    import torch
+
+    body = f"fun x:Bool. iter (if true then zero else ({term})) {{zero=>x;succ y=>y}}"
+    if higher_order:
+        src = f"def p:((Bool->Bool)->Bool)->Bool=fun k:(Bool->Bool)->Bool.k ({body})"
+        # Select the false input column of the supplied function.
+        inputs = (torch.tensor([[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),)
+    else:
+        src = f"def p:Bool->Bool={body}"
+        inputs = (torch.tensor([0.0, 1.0]),)
+    if code is None:
+        assert torch.equal(
+            rumc.compile(src, max_nat_support=4)(*inputs), torch.tensor([0.0, 1.0])
+        )
+    else:
+        with pytest.raises(rumc.RumError) as exc:
+            rumc.compile(src, max_nat_support=4)
+        assert exc.value.code == code

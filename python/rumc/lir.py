@@ -120,6 +120,9 @@ class Layout:
     plan: tuple[Op, ...]
     holes: tuple[str, ...]
     hash: str
+    # Derived by shape analysis for a closed Nat result. The symbolic LIR
+    # and its content hash do not depend on this cached query.
+    nat_output_support: int | None = None
 
 
 def canonical(lay: Layout) -> bytes:

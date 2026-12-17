@@ -1,0 +1,11 @@
+--- a/python/rumc/frontend.py
++++ b/python/rumc/frontend.py
+@@ -595,7 +595,7 @@
+             base, base_uses = built.pop()
+             count, uses = built.pop()
+             captures = body_uses.keys() - {binding.id}
+-            if captures:
++            if False:
+                 key = min(captures, key=lambda k: body_uses[k].start)
+                 raise Diagnostic(
+                     "R0208",

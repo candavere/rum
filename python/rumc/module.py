@@ -195,7 +195,13 @@ class CompiledModule(nn.Module):
                 hint="Apply the function to a finite support with forward.",
             )
         dims = [prod(s.shape) for s in slots]
-        size = prod(dims) * prod(self.signature.output.shape)
+        if self.signature.output.ty.kind == "Nat":
+            support = self._layout.nat_output_support
+            if support is None:
+                raise RumError("IE0001", "missing closed Nat output support")
+            size = support
+        else:
+            size = prod(dims) * prod(self.signature.output.shape)
         if size > self._budget:
             raise RumError(
                 "R0402",

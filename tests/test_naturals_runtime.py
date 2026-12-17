@@ -293,3 +293,101 @@ def test_unknown_step_never_evaluated_as_a_closed_map():
     assert not scope.budget.buffers
     linked = replace(raw, holes=("opaque",))
     assert finish(linked, 4096, 1 << 24, 1 << 20) == linked
+
+
+@pytest.mark.parametrize(
+    "count",
+    [
+        "(if b then fun n:Nat.n else fun m:Nat.succ m) zero",
+        "(fun h:Nat->Nat.h zero) (if b then fun n:Nat.n else fun m:Nat.succ m)",
+        "((if b then fun n:Nat.fun q:Nat.iter n{zero=>q;succ i=>succ i} else fun m:Nat.fun r:Nat.succ (iter m{zero=>r;succ j=>succ j})) zero) zero",
+    ],
+)
+def test_codec_applies_internal_nat_arrows(count):
+    src = f"def p:Bool->Bool=fun b:Bool.iter ({count}) {{zero=>true;succ y=>if y then false else true}}"
+    p = rumc.check(src)
+    expected = torch.eye(2, dtype=F64)
+    matrix = rumc.encode(rumc.evaluate(p), p.ty, device="cpu", dtype=F64)
+    assert torch.equal(matrix, expected)
+    assert torch.equal(rumc.compile(p, dtype=F64).to_dense(), expected)
+
+
+def test_codec_applies_captured_nat_arrow():
+    src = "def p:(Nat->Nat)->Bool->Bool=fun f:Nat->Nat.fun b:Bool.if b then (iter (f zero) {zero=>true;succ y=>if y then false else true}) else (iter (f 1) {zero=>true;succ z=>if z then false else true})"
+    p = rumc.check(src)
+    inc = rumc.evaluate(rumc.check("def inc:Nat->Nat=fun d:Nat.succ d"))
+    finite = rumc.evaluate(p, [inc])
+    ty = rumc.Type("Fun", rumc.BOOL, rumc.BOOL)
+    assert torch.equal(
+        rumc.encode(finite, ty, device="cpu", dtype=F64),
+        torch.eye(2, dtype=F64).flip(0),
+    )
+    with pytest.raises(rumc.RumError, match="R0403"):
+        rumc.encode(inc, inc.fn.ty, device="cpu", dtype=F64)
+
+
+def test_codec_deep_successor_count_is_stack_safe():
+    src = (
+        "def f:Bool->Bool=fun x:Bool.iter ("
+        + "succ " * 1100
+        + "zero) {zero=>x;succ z=>z}"
+    )
+    p = rumc.check(src)
+    matrix = rumc.encode(rumc.evaluate(p), p.ty, device="cpu", dtype=F64)
+    assert torch.equal(matrix, torch.eye(2, dtype=F64))
+
+
+def test_optional_powers_do_not_consume_required_budget():
+    # Exact specialization of these nested body powers alone would require
+    # more coordinate visits than the mandatory lowering actually needs.
+    expensive = "def f:Nat->Bool=fun n:Nat.iter n{zero=>true;succ y=>iter 600{zero=>y;succ a=>iter 600{zero=>a;succ b=>if b then false else true}}}"
+    low_work = rumc.compile(expensive, max_plan_ops=35)
+    assert low_work.lir().count("Unfold(") == 3
+    counts = torch.ones(1)
+    assert torch.equal(low_work(counts), torch.tensor([1.0, 0.0]))
+    default = rumc.compile(expensive)
+    assert torch.equal(default(counts), torch.tensor([1.0, 0.0]))
+    source = "def f:Nat->Bool->Bool=fun n:Nat.fun x:Bool.if (iter n {zero=>true;succ y=>if y then false else true}) then ((iter 2 {zero=>fun a:Bool.a;succ k=>k}) x) else x"
+    n = torch.tensor([0.25, 0.5, 0.25])
+    x = torch.tensor([0.25, -0.5])
+    # This has a required 4-element closure and an optional 8-element table.
+    for dense in range(4, 13):
+        m = rumc.compile(source, max_dense_elems=dense)
+        assert torch.equal(m(n, x), x)
+        assert sum(buffer.numel() for buffer in m.buffers()) <= dense
+    assert "powers=" in rumc.compile(source, max_dense_elems=12).lir()
+    with pytest.raises(rumc.RumError, match="R0402"):
+        rumc.compile(source, max_dense_elems=3)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def n:Nat=7",
+        "def n:Nat=succ 6",
+        "def n:Nat=iter 3{zero=>4;succ t=>succ t}",
+    ],
+)
+def test_closed_nat_dense_conversion_checks_resolved_support(source, monkeypatch):
+    for dense in (0, 2, 7):
+        model = rumc.compile(source, max_dense_elems=dense, dtype=F64)
+        assert torch.equal(model(), enc(7))  # Forward uses max_nat_support.
+
+        def prohibit_materialization():
+            pytest.fail("to_dense called forward before enforcing the dense limit")
+
+        monkeypatch.setattr(model, "forward", prohibit_materialization)
+        with pytest.raises(rumc.RumError, match="R0402.*8 elements"):
+            model.to_dense()
+    model = rumc.compile(source, max_dense_elems=8, dtype=F64)
+    assert torch.equal(model.to_dense(), enc(7))
+
+
+def test_cli_overbudget_nat_is_a_shape_error(tmp_path, capsys):
+    from rumc.__main__ import main
+
+    source = tmp_path / "add.rum"
+    source.write_text(ADD, encoding="utf-8")
+    for count in ("4096", "-1"):
+        assert main(["run", str(source), count, "1"]) == 1
+        assert "R0701" in capsys.readouterr().err

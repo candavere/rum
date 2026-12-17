@@ -131,3 +131,10 @@ killed_by = "tests/test_naturals_runtime.py::test_iteration_state_gradients"
 target = "python/rumc/_materialize.py"
 patch = "iter-detaches-state.patch"
 description = "Detach each nonzero iteration state from its weighted term"
+
+[[mutant]]
+id = "iter-allows-capture"
+killed_by = "tests/test_nat_author_differential.py::test_iter_captured_outer_rejected_before_unused_binder"
+target = "python/rumc/frontend.py"
+patch = "iter-allows-capture.patch"
+description = "Skip the explicit check for outer linear captures in an iteration step"

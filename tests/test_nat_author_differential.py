@@ -1,11 +1,12 @@
 """independent paired source/reference grammar for strict Nat."""
 
 import re
+from pathlib import Path
 
 import pytest
 import rumc
 import torch
-from hypothesis import Phase, given, seed, settings
+from hypothesis import given
 from hypothesis import strategies as st
 from oracle.authors import load
 from oracle.profiles import DIFFERENTIAL
@@ -85,35 +86,30 @@ def _check(case, *, author_compiler=False):
         expected = torch.zeros_like(result)
         expected[n] = 1
         assert torch.equal(result, expected)
+    return source
 
 
-@given(closed_nats())
-@DIFFERENTIAL
-def test_nat_evaluator_all_sizes(case):
-    _check(case)
+def test_nat_evaluator_all_sizes():
+    sampled = []
+
+    @given(closed_nats())
+    @DIFFERENTIAL
+    def compare(case):
+        source = _check(case)
+        sampled.append(
+            any(int(token) >= 10 for token in re.findall(r"\b\d+\b", source))
+        )
+
+    compare()
+    assert sampled and 5 * sum(sampled) >= len(sampled), (
+        f"Nat >=10 in only {sum(sampled)}/{len(sampled)} compared programs"
+    )
 
 
 @given(closed_nats(ceiling=9))
 @DIFFERENTIAL
 def test_nat_author_compiler_below_cutoff(case):
     _check(case, author_compiler=True)
-
-
-def test_nat_literal_coverage():
-    sampled = []
-
-    @seed(50737)
-    @settings(max_examples=200, database=None, phases=(Phase.generate,), deadline=None)
-    @given(closed_nats())
-    def sample(case):
-        source, _ = _pair(case, load().syntax)
-        sampled.append(
-            any(int(token) >= 10 for token in re.findall(r"\b\d+\b", source))
-        )
-
-    sample()
-    assert len(sampled) == 200
-    assert sum(sampled) >= 40, f"Nat >=10 in only {sum(sampled)}/200 sources"
 
 
 @pytest.mark.parametrize("n", (9, 10, 11, 600))
@@ -170,3 +166,56 @@ def test_generated_distinct_nats(n, displacement):
     a = torch.nn.functional.pad(a, (0, length - a.numel()))
     b = torch.nn.functional.pad(b, (0, length - b.numel()))
     assert not torch.equal(a, b)
+
+
+def test_false_base_parity_through_600():
+    source = (
+        Path(__file__).resolve().parents[1] / "examples" / "parity.rum"
+    ).read_text()
+    checked = rumc.check(source)
+    model = rumc.compile(checked, dtype=torch.float64)
+    eye = torch.eye(601, dtype=torch.float64)
+    output = model(eye)
+    ref = load()
+    s = ref.syntax
+    basis = torch.eye(2, dtype=torch.float64)
+    for k in range(601):
+        term = s.TmIter(
+            s.TmFalse(),
+            "bit",
+            s.TmIf(s.TmVar("bit"), s.TmFalse(), s.TmTrue()),
+            _numeral(s, k),
+        )
+        actual = ref.evaluating.evaluate(term, {})
+        assert type(actual) is (s.VTrue if k % 2 else s.VFalse)
+        value = rumc.VTrue() if k % 2 else rumc.VFalse()
+        expected = basis[1 - (k % 2)]
+        assert rumc.evaluate(checked, [rumc.VNat(k)]) == value
+        assert output.dtype == torch.float64 and torch.equal(output[k], expected)
+        if 10 <= k <= 14:
+            author_output = ref.compiling.compile(term)({}).data.cpu()
+            assert torch.equal(author_output, torch.zeros_like(expected))
+            assert not torch.equal(author_output, expected)
+
+
+def test_all_distinct_naturals_after_padding():
+    rows = []
+    for n in range(601):
+        vector, value = _rum(str(n))
+        assert value == rumc.VNat(n)
+        assert 0 < vector.numel() <= 601
+        rows.append(torch.nn.functional.pad(vector, (0, 601 - vector.numel())))
+    assert torch.equal(torch.stack(rows), torch.eye(601, dtype=torch.float64))
+
+    ref = load()
+    a, b = (
+        ref.compiling.compile(_numeral(ref.syntax, n))({}).data.cpu() for n in (10, 11)
+    )
+    assert torch.equal(a, b) and torch.count_nonzero(a).item() == 0
+    assert not torch.equal(rows[10], rows[11])
+
+
+def test_iter_captured_outer_rejected_before_unused_binder():
+    with pytest.raises(rumc.Diagnostic) as failure:
+        rumc.check("def f:Nat->Nat=fun b:Nat.iter 0{zero=>1;succ y=>b}")
+    assert failure.value.code == "R0208"
