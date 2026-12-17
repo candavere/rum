@@ -1,0 +1,11 @@
+--- a/python/rumc/module.py
++++ b/python/rumc/module.py
+@@ -395,7 +395,7 @@
+                 f"compiled state keys differ: {sorted(expected ^ actual)}"
+             )
+         version = self._validate_extra(state_dict[prefix + "_extra_state"])
+-        if self._mode == "frozen" or version != self._layout.version:
++        if self._mode == "frozen":
+             fresh = materialize(
+                 self._layout,
+                 device=self._target.device,

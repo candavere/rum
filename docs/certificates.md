@@ -18,4 +18,7 @@ program in the same weight mode before loading. A frozen load compares every
 saved compiled tensor without writing to the module's shared buffers.
 Incompatible state raises `rumc.CertificateError`. After an IR version
 change, Rum recompiles the saved source and requires it to match the
-current program before it compares the weights.
+current program, then compares every saved compiled tensor before writing
+anything, regardless of mode. A changed trainable or random control weight
+cannot be migrated under that rule. Loading into the same IR version
+continues to restore trainable and random control weights.

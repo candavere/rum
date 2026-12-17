@@ -395,6 +395,28 @@ class CompiledModule(nn.Module):
                 f"compiled state keys differ: {sorted(expected ^ actual)}"
             )
         version = self._validate_extra(state_dict[prefix + "_extra_state"])
+        if self._mode == "frozen" or version != self._layout.version:
+            fresh = materialize(
+                self._layout,
+                device=self._target.device,
+                dtype=self._target.dtype,
+                store=BufferStore(),
+            )
+            for name, ref in fresh.constants.items():
+                incoming = state_dict[prefix + name]
+                if (
+                    not isinstance(incoming, Tensor)
+                    or incoming.dtype != ref.dtype
+                    or incoming.layout != ref.layout
+                    or not torch.equal(ref, incoming.to(ref.device))
+                    or (
+                        self._mode == "frozen"
+                        and not torch.equal(ref, getattr(self, name))
+                    )
+                ):
+                    raise CertificateError(
+                        f"compiled weight {prefix + name} differs from its layout"
+                    )
         if self._mode != "frozen":
             replacements: list[tuple[Tensor, Tensor]] = []
             for name in self._names:
@@ -410,27 +432,6 @@ class CompiledModule(nn.Module):
             with torch.no_grad():
                 for param, value in replacements:
                     param.copy_(value)
-            self._loaded_ir_version = version
-            return
-        fresh = materialize(
-            self._layout,
-            device=self._target.device,
-            dtype=self._target.dtype,
-            store=BufferStore(),
-        )
-        for name, ref in fresh.constants.items():
-            incoming = state_dict[prefix + name]
-            if (
-                not isinstance(incoming, Tensor)
-                or incoming.dtype != ref.dtype
-                or incoming.layout != ref.layout
-                or not torch.equal(ref, incoming.to(ref.device))
-                or not torch.equal(ref, getattr(self, name))
-            ):
-                raise CertificateError(
-                    f"frozen buffer {prefix + name} differs from its layout"
-                )
-
         self._loaded_ir_version = version
 
     def to_dense(self) -> Tensor:

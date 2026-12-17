@@ -310,3 +310,10 @@ id = "certificate-extern-scope"
 target = "python/rumc/module.py"
 patch = "certificate-extern-scope.patch"
 killed_by = "tests/test_certificates.py::test_proof_and_export"
+
+
+[[mutant]]
+id = "certificate-skip-migration-compare"
+target = "python/rumc/module.py"
+patch = "certificate-skip-migration-compare.patch"
+killed_by = "tests/test_certificates.py::test_trainable_ir_migration_checks_before_writing"

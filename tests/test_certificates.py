@@ -135,3 +135,63 @@ def test_modified_live_frozen_is_detected_without_repair():
     with pytest.raises(rumc.CertificateError):
         model.load_state_dict(saved)
     assert model.certify()["status"] == "modified"
+
+
+def test_trainable_ir_migration_checks_before_writing(monkeypatch):
+    old = rumc.compile(CORE, mode="trainable")
+    exact = old.state_dict()
+    with torch.no_grad():
+        next(old.parameters()).view(-1)[0] += 1
+    changed = old.state_dict()
+    same_ir = rumc.compile(CORE, mode="trainable")
+    same_ir.load_state_dict(changed)
+    assert same_ir.certify()["status"] == "modified"
+    monkeypatch.setattr(rumc.lir, "RUM_IR_VERSION", RUM_IR_VERSION + 1)
+    new = rumc.compile(CORE, mode="trainable")
+    with torch.no_grad():
+        next(new.parameters()).view(-1)[0] += 3
+    before = new.state_dict()
+    before_cert = new.certify()
+    try:
+        new.load_state_dict(changed)
+    except rumc.CertificateError:
+        pass
+    else:
+        raise AssertionError("cross-IR load accepted modified weights")
+    assert new.certify() == before_cert
+    assert all(
+        torch.equal(v, new.state_dict()[n])
+        for n, v in before.items()
+        if isinstance(v, torch.Tensor)
+    )
+    wrong_dtype = {
+        n: v.double() if isinstance(v, torch.Tensor) else v for n, v in exact.items()
+    }
+    with pytest.raises(rumc.CertificateError):
+        new.load_state_dict(wrong_dtype)
+    assert new.certify() == before_cert
+    new.load_state_dict(exact)
+    assert new.certify()["status"] == "valid"
+    assert new.certify()["loaded_ir_version"] == RUM_IR_VERSION
+
+
+def test_random_control_ir_migration_checks_weights(monkeypatch):
+    def control(seed):
+        return rumc.compile(
+            CORE, mode="type_only", generator=torch.Generator().manual_seed(seed)
+        )
+
+    saved = control(11).state_dict()
+    same_ir = control(12)
+    same_ir.load_state_dict(saved)
+    for n, weight in same_ir.named_parameters():
+        assert torch.equal(weight, saved[n])
+    monkeypatch.setattr(rumc.lir, "RUM_IR_VERSION", RUM_IR_VERSION + 1)
+    new = control(12)
+    before = new.state_dict()
+    with pytest.raises(rumc.CertificateError):
+        new.load_state_dict(saved)
+    assert new.certify()["status"] == "type_only"
+    assert "loaded_ir_version" not in new.certify()
+    for n, weight in new.named_parameters():
+        assert torch.equal(weight, before[n])
