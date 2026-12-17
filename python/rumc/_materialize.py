@@ -122,6 +122,35 @@ def execute(
             result = result.expand(batch + op.shape)
         elif op.tag == "ConstTensor":
             result = constants[op.buf].expand(batch + op.shape)
+        elif op.tag == "ContractCaptured":
+            matrix = values[op.args[0]]
+            captures = tuple(
+                values[i].flatten(start_dim=len(batch)) for i in op.args[1:]
+            )
+            curried = captures[len(captures) - op.spine :]
+            widths = tuple(v.shape[-1] for v in curried)
+            stride = prod(widths)
+            if op.rows:
+                partial: Tensor | None = None
+                for row in op.rows:
+                    offset = 0
+                    multiplier = 1
+                    for coordinate, width in zip(
+                        row[len(row) - op.spine :], widths, strict=True
+                    ):
+                        offset += coordinate * multiplier
+                        multiplier *= width
+                    term = matrix[..., offset::stride, row[0]]
+                    for axis, capture in zip(row[1:], captures, strict=True):
+                        term = term * capture[..., axis].unsqueeze(-1)
+                    partial = term if partial is None else partial + term
+                assert partial is not None
+            else:
+                partial = matrix[..., :0, :0].sum(dim=(-2, -1)).unsqueeze(-1)
+                partial = partial.expand(batch + (prod(op.shape),))
+                for capture in captures:
+                    partial = partial * capture[..., :0].sum(-1, keepdim=True)
+            result = partial.reshape(batch + op.shape)
         elif op.tag == "ContractStatic":
             matrix = values[op.args[0]]
             if op.columns:

@@ -89,6 +89,8 @@ class Op:
     ty: Type | None = None
     branches: tuple[Region, ...] = ()
     columns: tuple[int, ...] = ()
+    rows: tuple[tuple[int, ...], ...] = ()
+    spine: int = 0
 
 
 @dataclass(frozen=True)
@@ -115,6 +117,8 @@ def canonical(lay: Layout) -> bytes:
 
     def flat(op: Op) -> tuple[object, ...]:
         legacy = (op.tag, op.args, op.shape, op.slot, op.index, op.buf, op.spec)
+        if op.tag == "ContractCaptured":
+            return (*legacy, str(op.ty), len(op.branches), op.rows, op.spine)
         if op.tag == "ContractStatic":
             return (*legacy, str(op.ty), len(op.branches), op.columns)
         return (
@@ -253,6 +257,8 @@ def verify_lir(layout: Layout) -> None:
                 (op.tag in ("Input", "Param") or op.slot == -1)
                 and (op.tag == "Basis" or op.index == -1)
                 and (op.tag == "ContractStatic" or not op.columns)
+                and type(op.spine) is int
+                and (op.tag == "ContractCaptured" or (not op.rows and op.spine == 0))
                 and (op.tag == "ConstTensor" or op.buf == "")
                 and (op.tag == "Einsum" or op.spec == "")
                 and (op.tag == "IfRegion" or not op.branches),
@@ -297,6 +303,47 @@ def verify_lir(layout: Layout) -> None:
                     len(args) == 1 and prod(args[0]) == prod(op.shape), "bad reshape"
                 )
                 _check(not typed or op.ty == refs[0].ty, "reshape changes type")
+            elif op.tag == "ContractCaptured":
+                fn = refs[0].ty if refs else None
+                _check(
+                    typed
+                    and fn is not None
+                    and fn.arg is not None
+                    and fn.arg.kind == "Fun"
+                    and op.ty is not None
+                    and 0 <= op.spine < len(refs)
+                    and refs[0].shape == shape(fn)
+                    and op.shape == shape(op.ty)
+                    and all(
+                        r.ty is not None and shape(r.ty) == r.shape for r in refs[1:]
+                    ),
+                    "invalid captured contraction",
+                )
+                assert fn is not None and fn.arg is not None
+                result_ty = fn.result
+                for operand in refs[len(refs) - op.spine :]:
+                    _check(
+                        result_ty is not None
+                        and result_ty.arg == operand.ty
+                        and result_ty.result is not None,
+                        "invalid curried contraction operand",
+                    )
+                    assert result_ty is not None
+                    result_ty = result_ty.result
+                _check(result_ty == op.ty, "invalid curried contraction result")
+                widths = (dim(fn.arg), *(prod(r.shape) for r in refs[1:]))
+                _check(
+                    tuple(sorted(op.rows)) == op.rows
+                    and all(
+                        len(row) == len(widths)
+                        and all(
+                            type(i) is int and 0 <= i < d
+                            for i, d in zip(row, widths, strict=True)
+                        )
+                        for row in op.rows
+                    ),
+                    "invalid captured contraction axes",
+                )
             elif op.tag == "ContractStatic":
                 fn = refs[0].ty if len(refs) == 1 else None
                 _check(

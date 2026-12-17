@@ -296,7 +296,7 @@ def test_nonidentity_internal_closure_factors_at_low_dense_budget():
     assert torch.equal(
         model(b, x), b[0] * (x[:, 0] + x[:, 3]) + b[1] * (x[:, 1] + x[:, 2])
     )
-    assert "ContractStatic" in model.lir()
+    assert "ContractCaptured" in model.lir()
 
 
 def test_deep_internal_closure_basis_evaluation():
@@ -322,3 +322,43 @@ def test_eta_expanded_function_preserves_factoring():
     h = torch.arange(8.0).reshape(2, 4)
     g = torch.arange(4.0).reshape(2, 2)
     assert torch.equal(model(b, h, g), h @ g.flatten())
+
+
+def test_open_capture_below_dense_budget_and_gradients():
+    source = """def t: Bool -> ((Bool -> Bool) -> Bool) -> Bool -> Bool =
+      fun b:Bool. fun h:(Bool -> Bool)->Bool. fun c:Bool.
+      if b then h (fun x:Bool. if c then x else (if x then false else true))
+      else h (fun y:Bool. if y then c else c)"""
+    model = rumc.compile(source, max_dense_elems=2, dtype=torch.float64)
+    assert "ContractCaptured" in model.lir() and "ConstTensor" not in model.lir()
+    b = torch.tensor([0.25, 0.75], dtype=torch.float64, requires_grad=True)
+    h = torch.arange(8.0, dtype=torch.float64).reshape(2, 4).requires_grad_()
+    c = torch.tensor([0.1, 0.8], dtype=torch.float64, requires_grad=True)
+    want = b[0] * (h @ c[[0, 1, 1, 0]]) + b[1] * (h @ c[[0, 0, 1, 1]])
+    torch.testing.assert_close(model(b, h, c), want)
+    assert torch.autograd.gradcheck(model, (b, h, c))
+    assert torch.autograd.gradgradcheck(model, (b, h, c))
+    assert torch.equal(
+        torch.compile(model, backend="eager", fullgraph=True)(b, h, c), model(b, h, c)
+    )
+
+
+def test_fused_curried_application_avoids_function_intermediate():
+    src = """def t: ((Bool -> Bool) -> Bool -> Bool -> Bool) -> Bool -> Bool -> Bool -> Bool =
+      fun h:(Bool -> Bool) -> Bool -> Bool -> Bool.
+      fun c:Bool. fun u:Bool. fun v:Bool.
+      h (fun x:Bool. if c then x else (if x then false else true)) u v"""
+    model = rumc.compile(src, max_dense_elems=2, dtype=torch.float64)
+    assert "ContractCaptured" in model.lir() and "ConstTensor" not in model.lir()
+    h = torch.arange(32.0, dtype=torch.float64).reshape(8, 4).requires_grad_()
+    c, u, v = [
+        torch.tensor(row, dtype=torch.float64, requires_grad=True)
+        for row in [[0.1, 0.8], [0.4, -0.7], [0.3, 0.5]]
+    ]
+    want = torch.einsum("ovui,i,u,v->o", h.reshape(2, 2, 2, 4), c[[0, 1, 1, 0]], u, v)
+    torch.testing.assert_close(model(h, c, u, v), want)
+    assert torch.autograd.gradcheck(model, (h, c, u, v))
+    assert torch.autograd.gradgradcheck(model, (h, c, u, v))
+    torch.testing.assert_close(
+        torch.compile(model, backend="eager", fullgraph=True)(h, c, u, v), want
+    )

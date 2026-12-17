@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from dataclasses import dataclass, replace
+from itertools import product
 from math import prod
 
 from blake3 import blake3
@@ -280,21 +281,44 @@ class _Scope:
             )
         elif n.kind == "App":
             fn, arg = n.children
-            if arg.ty.kind == "Fun" and not arg.ctx and dim(arg.ty) > self.budget.dense:
-                columns = tuple(sorted(_coords(arg, {}, self.budget)))
+            out_ty = n.ty
+            for pv in pending:
+                assert out_ty.arg == pv.ty and out_ty.result is not None
+                out_ty = out_ty.result
+            if arg.ty.kind == "Fun" and arg.kind != "Var" and out_ty.kind != "Fun":
                 fn_value = yield (self, fn, env, ())
-                value = self.emit(
+                keys = _captures(arg, env)
+                captures = tuple(env[k] for k in keys)
+                bounds = tuple(dim(v.ty) for v in captures)
+                pending_dims = tuple(dim(v.ty) for v in pending)
+                combinations = prod(pending_dims)
+                self.budget.basis_step(prod(bounds))
+                rows: list[tuple[int, ...]] = []
+                if all(bounds):
+                    for assignment in product(*(range(d) for d in bounds)):
+                        bindings = {
+                            k: (i,) for k, i in zip(keys, assignment, strict=True)
+                        }
+                        columns = _coords(arg, bindings, self.budget)
+                        self.budget.basis_step(
+                            len(columns) * combinations * (1 + len(keys) + len(pending))
+                        )
+                        for curried in product(*(range(d) for d in pending_dims)):
+                            rows.extend((col, *assignment, *curried) for col in columns)
+                return self.emit(
                     Op(
-                        "ContractStatic",
-                        (fn_value.ref,),
-                        shape(n.ty),
-                        ty=n.ty,
-                        columns=columns,
+                        "ContractCaptured",
+                        (
+                            fn_value.ref,
+                            *(v.ref for v in captures),
+                            *(v.ref for v in pending),
+                        ),
+                        shape(out_ty),
+                        ty=out_ty,
+                        spine=len(pending),
+                        rows=tuple(sorted(rows)),
                     )
                 )
-                for v in pending:
-                    value = self.apply(value, v)
-                return value
             arg_value = yield (self, arg, env, ())
             return (yield (self, fn, env, (arg_value, *pending)))
         elif n.kind == "Fun":
