@@ -59,6 +59,8 @@ def _interpret(node: Node, bindings: dict[int, Tensor], anchor: Tensor) -> Tenso
         )
         return result.reshape(shape(node.ty))
     assert node.kind == "Fun" and node.ty.arg is not None and node.binder is not None
+    if not dim(node.ty):
+        return anchor.new_empty(shape(node.ty))
     domain = node.ty.arg
     columns: list[Tensor] = []
     indices = torch.arange(dim(domain), device=anchor.device)

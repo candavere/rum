@@ -168,6 +168,7 @@ class TypedProgram:
     filename: str
     types: tuple[Type, ...]
     contexts: tuple[tuple[int, ...], ...]
+    shared: frozenset[int] = frozenset()
 
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
@@ -592,16 +593,37 @@ def check(program: Program | str) -> TypedProgram:
 
 
 def verify_tir(p: TypedProgram) -> None:
+    verify_tir_fragment(p, p.root, p.ty, (), {})
+    if p.shared:
+        reachable: set[int] = set()
+        stack = [p.root]
+        while stack:
+            node = stack.pop()
+            if node.id not in reachable:
+                reachable.add(node.id)
+                stack.extend(node.children)
+        if not p.shared <= reachable:
+            raise IrViolation(p.root, "shared node is not reachable")
+
+
+def verify_tir_fragment(
+    p: TypedProgram,
+    root: Node,
+    ty: Type,
+    ctx: tuple[int, ...],
+    bindings: dict[int, tuple[str, Type]],
+) -> None:
     """Check the proof tree top down, using only node annotations and lexical scope."""
-    root = p.root
     end = len(p.source.encode("utf-8"))
-    if root.ty != p.ty or root.ctx != ():
-        raise IrViolation(root, "root must be closed at its declared type")
+    if root.ty != ty or root.ctx != ctx or set(bindings) != set(ctx):
+        raise IrViolation(
+            root, "root judgment does not match its declared type and context"
+        )
     ids: dict[int, Node] = {}
     active: set[int] = set()
-    binders: set[int] = set()
-    scope: dict[int, tuple[str, Type]] = {}
-    names: set[str] = set()
+    binders = set(bindings)
+    scope = dict(bindings)
+    names = {name for name, _ in bindings.values()}
     work = [(root, False)]
     while work:
         n, leaving = work.pop()

@@ -78,7 +78,7 @@ description = "Accept disjoint branch contexts as a linear partition"
 
 [[mutant]]
 id = "if-swap"
-killed_by = "tests/test_regions.py::test_branch_order"
+killed_by = "tests/test_conditional_properties.py::test_generated_conditional_properties"
 target = "python/rumc/_materialize.py"
 patch = "if-swap.patch"
 description = "Swap then and else graphs"
@@ -92,7 +92,7 @@ description = "Detach the conditional selector"
 
 [[mutant]]
 id = "if-precision"
-killed_by = "tests/test_regions.py::test_soft_selector_precision"
+killed_by = "tests/test_conditional_properties.py::test_generated_conditional_properties"
 target = "python/rumc/_materialize.py"
 patch = "if-precision.patch"
 description = "Downcast the conditional coefficients to float32"

@@ -4,8 +4,9 @@ import itertools
 from dataclasses import replace
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
+from oracle.profiles import DIFFERENTIAL
 from rumc import (
     Diagnostic,
     IrViolation,
@@ -194,7 +195,7 @@ def test_deep_shared_graph_and_budget():
     assert "15" in exc.value.message and exc.value.span and exc.value.hint
 
 
-@settings(max_examples=75, derandomize=True, deadline=None, database=None)
+@DIFFERENTIAL
 @given(
     st.lists(
         st.tuples(st.booleans(), st.booleans(), st.booleans()), min_size=1, max_size=20
@@ -233,3 +234,40 @@ def test_nested_grammar():
     )
     assert evaluate(normalize(deep)) == VTrue()
     assert parse(pretty(deep)) == parse(deep.source)
+
+
+def test_linear_figure_6a():
+    # Check expected output ordering for this guard example.
+    assert _code("def fig:Bool->Bool=fun x: Bool. if x then false else x") == "R0201"
+
+
+def test_closed_shared_provenance_distinguishes_independent_occurrences():
+    expr = "(if false then true else false)"
+    independent = check(f"def v:Bool=if true then {expr} else {expr}")
+    result = normalize(independent)
+    assert not result.shared
+    assert result.root.children[1] is not result.root.children[2]
+    shared = check(f"def v:Bool=(fun x:Bool.if true then x else x) {expr}")
+    result = normalize(shared)
+    _, a, b = result.root.children
+    assert a is b and a.id in result.shared
+
+
+def test_every_rewrite_verifies_the_replacement(monkeypatch):
+    import importlib
+
+    norm = importlib.import_module("rumc.normalize")
+    actual = norm.verify_tir_fragment
+    judgements = []
+
+    def observe(program, root, ty, ctx, bindings):
+        judgements.append((root.kind, ty, ctx))
+        return actual(program, root, ty, ctx, bindings)
+
+    monkeypatch.setattr(norm, "verify_tir_fragment", observe)
+    p = check(
+        "def a:Bool->Bool=fun x:Bool.(if true then (fun z:Bool.z) else (fun y:Bool.y)) x"
+    )
+    normalize(p, max_dense_elems=3)
+    assert [kind for kind, _, _ in judgements] == ["Var", "Var", "If"]
+    assert all(ctx == (0,) for _, _, ctx in judgements)

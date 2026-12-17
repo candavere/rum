@@ -6,9 +6,10 @@ from dataclasses import replace
 import pytest
 import rumc
 import torch
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 from oracle.authors import load, translate
+from oracle.profiles import DIFFERENTIAL
 from rumc.normalize import normalize
 
 
@@ -69,14 +70,14 @@ def _reference(function, bits):
 
 
 @given(conditionals())
-@settings(max_examples=64, derandomize=True, deadline=None, database=None)
+@DIFFERENTIAL
 def test_reference_conditional_programs(function):
     for bits in itertools.product((True, False), repeat=2):
         _reference(function, bits)
 
 
 @given(conditionals())
-@settings(max_examples=64, derandomize=True, deadline=None, database=None)
+@DIFFERENTIAL
 def test_compiler_conditional_programs(function):
     for bits in itertools.product((True, False), repeat=2):
         p, args, basis = _reference(function, bits)

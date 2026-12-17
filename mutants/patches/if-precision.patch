@@ -1,11 +1,11 @@
 --- a/python/rumc/_materialize.py
 +++ b/python/rumc/_materialize.py
-@@ -91,7 +91,7 @@
+@@ -129,7 +129,7 @@
          elif op.tag == "Einsum":
              result = torch.einsum(op.spec, *(values[i] for i in op.args))
-         elif op.tag == "IfRegion":
+         elif op.tag == "Mix":
 -            selector = values[op.args[0]]
 +            selector = values[op.args[0]].float()
-             params = tuple(values[j] for j in op.args[1:])
-             yes, no = op.branches
-             then_value = execute(yes.plan, params, constants, anchor, batch, yes.result)
+             then_value, else_value = values[op.args[1]], values[op.args[2]]
+             axes = batch + (1,) * len(op.shape)
+             result = (

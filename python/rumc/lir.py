@@ -125,17 +125,31 @@ def canonical(lay: Layout) -> bytes:
 
     def nested(plan: tuple[Op, ...]) -> bytes:
         stream = bytearray()
-        for op in plan:
-            for branch in op.branches:
-                body = payload(
+        todo: list[Region | int] = [
+            b for op in reversed(plan) for b in reversed(op.branches)
+        ]
+        while todo:
+            branch = todo.pop()
+            if isinstance(branch, int):
+                stream[branch : branch + 8] = (len(stream) - branch - 8).to_bytes(
+                    8, "little"
+                )
+                continue
+            offset = len(stream)
+            stream.extend(bytes(8))
+            stream.extend(
+                payload(
                     (
                         [sig(p) for p in branch.params],
                         [flat(q) for q in branch.plan],
                         branch.result,
                     )
-                ) + nested(branch.plan)
-                stream.extend(len(body).to_bytes(8, "little"))
-                stream.extend(body)
+                )
+            )
+            todo.append(offset)
+            todo.extend(
+                b for op in reversed(branch.plan) for b in reversed(op.branches)
+            )
         return bytes(stream)
 
     fields = (
@@ -208,6 +222,8 @@ def verify_lir(layout: Layout) -> None:
     used_buffers: set[str] = set()
     typed = any(op.ty is not None or op.branches for op in layout.plan)
 
+    pending = [(layout.plan, layout.inputs, len(layout.plan) - 1, layout.output, False)]
+
     def scope(
         plan: tuple[Op, ...],
         params: tuple[Slot, ...],
@@ -232,7 +248,7 @@ def verify_lir(layout: Layout) -> None:
             uses.update(op.args)
             _check(
                 (op.tag in ("Input", "Param") or op.slot == -1)
-                and (op.tag == "Basis" or op.index == -1)
+                and (op.tag in ("Basis", "TraceIdentity") or op.index == -1)
                 and (op.tag == "ConstTensor" or op.buf == "")
                 and (op.tag == "Einsum" or op.spec == "")
                 and (op.tag == "IfRegion" or not op.branches),
@@ -277,6 +293,23 @@ def verify_lir(layout: Layout) -> None:
                     len(args) == 1 and prod(args[0]) == prod(op.shape), "bad reshape"
                 )
                 _check(not typed or op.ty == refs[0].ty, "reshape changes type")
+            elif op.tag == "TraceIdentity":
+                fn = refs[0].ty if len(refs) == 1 else None
+                identity = fn.arg if fn is not None else None
+                _check(
+                    typed
+                    and fn is not None
+                    and identity is not None
+                    and identity.arg is not None
+                    and identity.arg == identity.result
+                    and op.ty is not None
+                    and fn.result == op.ty
+                    and refs[0].shape == shape(fn)
+                    and op.shape == shape(op.ty)
+                    and type(op.index) is int
+                    and op.index == dim(identity.arg),
+                    "invalid identity trace",
+                )
             elif op.tag == "Einsum":
                 _verify_spec(op.spec, args, op.shape)
                 if typed:
@@ -310,12 +343,14 @@ def verify_lir(layout: Layout) -> None:
                         ),
                         "branch signature mismatch",
                     )
-                    scope(
-                        branch.plan,
-                        branch.params,
-                        branch.result,
-                        Slot("result", op.ty, op.shape),
-                        local=True,
+                    pending.append(
+                        (
+                            branch.plan,
+                            branch.params,
+                            branch.result,
+                            Slot("result", op.ty, op.shape),
+                            True,
+                        )
                     )
             elif op.tag == "Output":
                 _check(
@@ -341,7 +376,9 @@ def verify_lir(layout: Layout) -> None:
             "incompatible branch result",
         )
 
-    scope(layout.plan, layout.inputs, len(layout.plan) - 1, layout.output, local=False)
+    while pending:
+        plan, params, result, expected, local = pending.pop()
+        scope(plan, params, result, expected, local=local)
     _check(used_buffers == set(data), "unused buffer")
     _check(
         blake3(canonical(layout)).hexdigest() == layout.hash, "content hash mismatch"
@@ -351,23 +388,32 @@ def verify_lir(layout: Layout) -> None:
 def show(layout: Layout) -> str:
     lines = [f"rumc ir {layout.version} {layout.hash}"]
 
-    def render(plan: tuple[Op, ...], indent: str) -> None:
-        for i, op in enumerate(plan):
-            detail = {
-                "Input": str(op.slot),
-                "Param": str(op.slot),
-                "Basis": str(op.index),
-                "ConstTensor": op.buf,
-                "Einsum": op.spec,
-            }.get(op.tag, "")
-            refs = ", ".join(f"%{j}" for j in op.args)
-            lines.append(f"{indent}%{i} = {op.tag}({refs}) {detail} : {op.shape}")
-            for label, graph in zip(("then", "else"), op.branches):
-                lines.append(f"{indent}  {label}:")
-                render(graph.plan, indent + "    ")
-                lines.append(f"{indent}    yield %{graph.result}")
+    tasks: list[tuple[str, int, Op] | str] = [
+        ("", i, op) for i, op in reversed(list(enumerate(layout.plan)))
+    ]
+    while tasks:
+        task = tasks.pop()
+        if isinstance(task, str):
+            lines.append(task)
+            continue
+        indent, i, op = task
+        detail = {
+            "Input": str(op.slot),
+            "Param": str(op.slot),
+            "Basis": str(op.index),
+            "ConstTensor": op.buf,
+            "Einsum": op.spec,
+        }.get(op.tag, "")
+        refs = ", ".join(f"%{j}" for j in op.args)
+        lines.append(f"{indent}%{i} = {op.tag}({refs}) {detail} : {op.shape}")
+        for label, graph in reversed(tuple(zip(("then", "else"), op.branches))):
+            tasks.append(f"{indent}    yield %{graph.result}")
+            tasks.extend(
+                (indent + "    ", j, q)
+                for j, q in reversed(list(enumerate(graph.plan)))
+            )
+            tasks.append(f"{indent}  {label}:")
 
-    render(layout.plan, "")
     return "\n".join(lines)
 
 

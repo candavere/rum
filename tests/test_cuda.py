@@ -64,9 +64,13 @@ GUARD = """def guard : Bool -> Bool -> Bool =
 
 def _matrix(device, batch, dtype):
     model = rumc.compile(GUARD, device=device, dtype=dtype)
-    h = torch.tensor([0.25, 0.75], device=device, dtype=dtype).expand(batch, 2)
-    x = torch.tensor([0.5, 0.5], device=device, dtype=dtype).expand(batch, 2)
-    expected = torch.tensor([0.375, 0.625], device=device, dtype=dtype).expand(batch, 2)
+    rows = torch.arange(batch, device=device, dtype=torch.int64)
+    danger = ((rows % 3) + 1).to(dtype) / 4
+    go = ((rows % 5) + 1).to(dtype) / 8
+    h = torch.stack((danger, 1 - danger), dim=-1)
+    x = torch.stack((go, 1 - go), dim=-1)
+    permitted = (1 - danger) * go
+    expected = torch.stack((permitted, 1 - permitted), dim=-1)
     out = model(h, x)
     assert out.dtype == dtype and out.device == h.device
     assert torch.equal(out, expected) and torch.equal(model(h[0], x[0]), expected[0])
@@ -97,3 +101,20 @@ def test_cuda_guard_graph_capture_no_sync():
     finally:
         torch.cuda.set_sync_debug_mode(prev)
     assert all(torch.equal(y, expected) for y in ys)
+
+
+def test_cuda_forced_commuting_gradients():
+    source = """def c : Bool -> Bool -> Bool =
+     fun b: Bool. fun x: Bool.
+     (if b then (fun p: Bool. p) else (fun q: Bool. if q then false else true))
+     (if x then false else true)"""
+    mod = rumc.compile(source, device="cuda", dtype=torch.float64, max_dense_elems=2)
+    assert mod.lir().count("IfRegion(") == 3
+    b = torch.tensor([0.7, 0.3], device="cuda", dtype=torch.float64, requires_grad=True)
+    x = torch.tensor([0.4, 0.6], device="cuda", dtype=torch.float64, requires_grad=True)
+    expected = b[0] * x.flip(0) + b[1] * x
+    torch.testing.assert_close(mod(b, x), expected)
+    torch.testing.assert_close(
+        torch.autograd.functional.jacobian(mod, (b, x)),
+        (torch.stack((x.flip(0), x), dim=1), torch.stack((b.flip(0), b))),
+    )

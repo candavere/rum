@@ -101,10 +101,11 @@ def run(*, device, seed, steps, revision):
         for _ in range(20):
             random_policy = _model(1, 12).to(dev)
             go = random_policy(check_x[:, 1:]).softmax(-1)
-            result = guard(probability, go)[:, 0]
-            excess = result - probability[:, 1]
-            violations += ((excess > 0) | ~torch.isfinite(result)).sum()
-            max_excess = torch.maximum(max_excess, excess.max())
+            result = guard(probability, go)
+            excess = result[:, 0] - probability[:, 1]
+            finite = torch.isfinite(result).all(-1) & torch.isfinite(excess)
+            violations += ((excess > 0) | ~finite).sum()
+            max_excess = torch.maximum(max_excess, torch.where(finite, excess, 0).max())
         metrics["guard_property"] = {
             "violations": int(violations.item()),
             "comparisons": 20 * len(check_x),

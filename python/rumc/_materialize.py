@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 
 import torch
@@ -54,6 +54,41 @@ def _constant(buf: Buffer, anchor: Tensor) -> Tensor:
     return flat.reshape(buf.shape)
 
 
+def _schedule(ops: tuple[Op, ...]) -> tuple[Op, ...]:
+    # Translate verified lexical references to a flat, statically ordered tape.
+    flat: list[Op] = []
+    work: list[tuple[Op, list[int], tuple[int, ...]]] = []
+    refs: list[int] = []
+    mix: list[tuple[int, list[int], list[int]]] = []
+    work.extend((op, refs, ()) for op in reversed(ops))
+    while work:
+        op, indices, params = work.pop()
+        if op.tag == "Param":
+            indices.append(params[op.slot])
+            continue
+        if op.tag == "IfRegion":
+            captures = tuple(indices[j] for j in op.args[1:])
+            yes, no = op.branches
+            yes_refs: list[int] = []
+            no_refs: list[int] = []
+            args = [indices[op.args[0]]]
+            # A synthetic tape op receives the two branch result references
+            # from append-only lists after both branch plans have executed.
+            work.append((Op("Mix", (), op.shape), indices, ()))
+            work.extend((q, no_refs, captures) for q in reversed(no.plan))
+            work.extend((q, yes_refs, captures) for q in reversed(yes.plan))
+            mix.append((args[0], yes_refs, no_refs))
+            continue
+        if op.tag == "Mix":
+            selector, then_refs, else_refs = mix.pop()
+            lowered = replace(op, args=(selector, then_refs[-1], else_refs[-1]))
+        else:
+            lowered = replace(op, args=tuple(indices[j] for j in op.args))
+        indices.append(len(flat))
+        flat.append(lowered)
+    return tuple(flat)
+
+
 def materialize(
     layout: Layout,
     *,
@@ -66,7 +101,7 @@ def materialize(
     for buf in layout.buffers:
         key = (layout.hash, buf.name, anchor.device, dtype)
         constants[buf.name] = store.acquire(key, lambda b=buf: _constant(b, anchor))
-    return Plan(layout.plan, constants, anchor)
+    return Plan(_schedule(layout.plan), constants, anchor)
 
 
 def execute(
@@ -75,7 +110,6 @@ def execute(
     constants: dict[str, Tensor],
     anchor: Tensor,
     batch: tuple[int, ...],
-    yield_ref: int | None = None,
 ) -> Tensor:
     """Run the finite linear fragment. No data-dependent host decisions."""
     values: list[Tensor] = []
@@ -88,14 +122,15 @@ def execute(
             result = result.expand(batch + op.shape)
         elif op.tag == "ConstTensor":
             result = constants[op.buf].expand(batch + op.shape)
+        elif op.tag == "TraceIdentity":
+            width = op.index
+            matrix = values[op.args[0]].reshape(batch + (prod(op.shape), width, width))
+            result = matrix.diagonal(dim1=-2, dim2=-1).sum(-1).reshape(batch + op.shape)
         elif op.tag == "Einsum":
             result = torch.einsum(op.spec, *(values[i] for i in op.args))
-        elif op.tag == "IfRegion":
+        elif op.tag == "Mix":
             selector = values[op.args[0]]
-            params = tuple(values[j] for j in op.args[1:])
-            yes, no = op.branches
-            then_value = execute(yes.plan, params, constants, anchor, batch, yes.result)
-            else_value = execute(no.plan, params, constants, anchor, batch, no.result)
+            then_value, else_value = values[op.args[1]], values[op.args[2]]
             axes = batch + (1,) * len(op.shape)
             result = (
                 selector[..., 0].reshape(axes) * then_value
@@ -109,6 +144,4 @@ def execute(
         else:
             raise ValueError(f"unknown tensor operation {op.tag}")
         values.append(result)
-    if yield_ref is not None:
-        return values[yield_ref]
     raise ValueError("layout has no output")

@@ -42,7 +42,7 @@ size. For CUDA, use the corresponding PyTorch 2.10 CUDA build and pass
 Both branches must use the same linear variables, and the selector must use
 a disjoint set. The selector's true and false coordinates weight the two
 branch outputs; the compiled conditional is not a lazy branch. In the guard,
-a definite hazard returns false, and a definite absence of hazard returns
+a definite hazard returns `[0, g_true + g_false]` (false for a normalized decision vector), and a definite absence of hazard returns
 the go input.
 
 ## Scope

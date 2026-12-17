@@ -259,3 +259,27 @@ def test_vector_nested_in_function_input():
     k = torch.arange(12, dtype=torch.float32).reshape(2, 6)
     x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     assert torch.equal(m(k, x), k @ x.flatten())
+
+
+def test_deep_conditionals_end_to_end():
+    depth = 1300
+    src = "def deep: Bool = " + "if true then " * depth + "false" + " else true" * depth
+    m = rumc.compile(src)
+    assert torch.equal(m(), torch.tensor([0.0, 1.0]))
+    assert m.lir().count("IfRegion(") == depth
+
+
+def test_closed_beta_argument_shared():
+    src = "if true then false else true"
+    for i in range(8):
+        src = f"(fun x{i}:Bool. if true then x{i} else x{i}) ({src})"
+    m = rumc.compile("def e:Bool = " + src, max_plan_ops=200)
+    assert torch.equal(m(), torch.tensor([0.0, 1.0]))
+
+
+def test_identity_argument_is_factored_below_dense_limit():
+    src = "def test: Bool -> ((Bool -> Bool) -> Bool) -> Bool = fun b:Bool. fun h:(Bool -> Bool)->Bool. if b then h (fun x:Bool. x) else h (fun y:Bool. y)"
+    m = rumc.compile(src, max_dense_elems=2)
+    b = torch.tensor([0.2, 0.6])
+    h = torch.arange(8.0).reshape(2, 4)
+    torch.testing.assert_close(m(b, h), b.sum() * (h[:, 0] + h[:, 3]))

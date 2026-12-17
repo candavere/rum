@@ -5,7 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from .errors import RumError
-from .frontend import BOOL, IrViolation, Node, Type, TypedProgram, verify_tir
+from .frontend import (
+    BOOL,
+    IrViolation,
+    Node,
+    Type,
+    TypedProgram,
+    verify_tir,
+    verify_tir_fragment,
+)
 
 # The binding tuple is restricted to the current node's free variables. Keeping
 # unrelated bindings would destroy sharing after two nested conditionals.
@@ -45,7 +53,11 @@ class _Remember:
 
 @dataclass(frozen=True, slots=True)
 class _RememberApp:
-    key: tuple[int, int]
+    key: tuple[int, int, int]
+    site: Node
+    fn: Node
+    arg: Node
+    rewritten: bool
 
 
 _Task = _Visit | _Assemble | _Apply | _Join | _Remember | _RememberApp
@@ -81,6 +93,8 @@ def normalize(
     verify_tir(program)
     nodes: dict[int, Node] = {}
     names: dict[int, str] = {}
+    binder_types: dict[int, Type] = {}
+    shared: set[int] = set()
     reserved: set[str] = set()
     pending = [program.root]
     while pending:
@@ -91,6 +105,8 @@ def normalize(
         pending.extend(reversed(node.children))
         if node.kind == "Fun" and node.binder is not None and node.name:
             names[node.binder] = node.name
+            assert node.ty.arg is not None
+            binder_types[node.binder] = node.ty.arg
             reserved.add(node.name)
 
     def new_name(binder: int) -> str:
@@ -109,12 +125,13 @@ def normalize(
         assigned.add(names[binder])
 
     fresh = max(names, default=-1) + 1
-    next_id = max(nodes) + 1
+    original_limit = max(nodes)
+    next_id = original_limit + 1
     work = 0
-    arena: dict[tuple[str, Type, int | None, tuple[int, ...]], Node] = {}
+    arena: dict[tuple[str, Type, int | None, tuple[int, ...], int | None], Node] = {}
     contexts = {c: c for c in program.contexts}
     memo: dict[_Key, Node] = {}
-    reductions: dict[tuple[int, int], Node] = {}
+    reductions: dict[tuple[int, int, int], Node] = {}
     growth: dict[int, int] = {}
     sites: dict[int, Node] = {}
 
@@ -141,7 +158,16 @@ def normalize(
         binder: int | None = None,
     ) -> Node:
         nonlocal next_id
-        key = (kind, ty, binder, tuple(child.id for child in children))
+        # Only aliases with the same source provenance may merge into a
+        # shared computed argument; matching independent closed expressions
+        # are not evidence of duplication introduced by normalization.
+        key = (
+            kind,
+            ty,
+            binder,
+            tuple(child.id for child in children),
+            site.id if kind in ("App", "If") else None,
+        )
         if key in arena:
             return arena[key]
         spend(site)
@@ -207,6 +233,7 @@ def normalize(
                 if binder is None or n.ty.arg is None:
                     raise IrViolation(n, "missing lambda binder")
                 names[fresh] = new_name(fresh)
+                binder_types[fresh] = n.ty.arg
                 param = emit(n, "Var", n.ty.arg, binder=fresh)
                 env = (*env, (binder, param))
                 binder = fresh
@@ -226,15 +253,19 @@ def normalize(
                 values.append(emit(n, n.kind, n.ty, args, task.binder))
         elif isinstance(task, _Apply):
             fn, arg, site = task.fn, task.arg, task.site
-            pair = (fn.id, arg.id)
+            pair = (fn.id, arg.id, site.id)
             if pair in reductions:
                 values.append(reductions[pair])
                 continue
-            tasks.append(_RememberApp(pair))
+            beta = fn.kind == "Fun" and fn.binder is not None
+            commute = fn.kind == "If" and _too_large(fn.ty, max_dense_elems)
+            tasks.append(_RememberApp(pair, site, fn, arg, beta or commute))
+            if (beta or commute) and arg.kind in ("App", "If") and arg.ty.kind != "Fun":
+                shared.add(arg.id)
             if fn.kind == "Fun" and fn.binder is not None:
                 spend(site)
                 tasks.append(_Visit(fn.children[0], ((fn.binder, arg),)))
-            elif fn.kind == "If" and _too_large(fn.ty, max_dense_elems):
+            elif commute:
                 spend(site)
                 selector, yes, no = fn.children
                 tasks.extend(
@@ -252,11 +283,30 @@ def normalize(
         elif isinstance(task, _Remember):
             memo[task.key] = values[-1]
         else:
-            reductions[task.key] = values[-1]
+            rewritten = values[-1]
+            if task.rewritten:
+                expected = tuple(sorted((*task.fn.ctx, *task.arg.ctx)))
+                bindings = {b: (names[b], binder_types[b]) for b in expected}
+                verify_tir_fragment(
+                    program, rewritten, task.site.ty, expected, bindings
+                )
+            reductions[task.key] = rewritten
 
     (root,) = values
     if root.ty != program.root.ty or root.ctx != program.root.ctx:
         raise IrViolation(root, "normalization changed the root judgment")
-    result = replace(program, root=root, contexts=tuple(contexts))
+    reachable: set[int] = set()
+    todo = [root]
+    while todo:
+        node = todo.pop()
+        if node.id not in reachable:
+            reachable.add(node.id)
+            todo.extend(node.children)
+    result = replace(
+        program,
+        root=root,
+        contexts=tuple(contexts),
+        shared=frozenset(shared & reachable),
+    )
     verify_tir(result)
     return result

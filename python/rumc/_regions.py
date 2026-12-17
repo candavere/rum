@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Generator
 from dataclasses import dataclass, replace
 from math import prod
 
@@ -36,29 +37,40 @@ def _key(node: Node) -> int:
     return -1 - id(node)
 
 
-def _must(root: Node, env: dict[int, _Value]) -> dict[int, Node]:
+def _must(
+    root: Node, env: dict[int, _Value], shared: frozenset[int]
+) -> dict[int, Node]:
     """First-order DAG computations needed on *every* execution path."""
     memo: dict[int, dict[int, Node]] = {}
 
-    def visit(n: Node) -> dict[int, Node]:
+    todo = [(root, False)]
+    while todo:
+        n, done = todo.pop()
         key = _key(n)
-        if key not in memo:
-            nodes: dict[int, Node] = {}
-            if key not in env:
-                if n.kind == "If":
-                    c, t, f = n.children
-                    nodes.update(visit(c))
-                    right = visit(f)
-                    nodes.update({k: v for k, v in visit(t).items() if k in right})
-                elif n.kind != "Fun":
-                    for child in n.children:
-                        nodes.update(visit(child))
-            if n.ty.kind != "Fun" and n.kind not in ("True", "False", "Var") and n.ctx:
-                nodes[key] = n
-            memo[key] = nodes
-        return memo[key]
-
-    return visit(root)
+        if key in memo:
+            continue
+        children = () if key in env or n.kind == "Fun" else n.children
+        if not done and children:
+            todo.append((n, True))
+            todo.extend((child, False) for child in reversed(children))
+            continue
+        nodes: dict[int, Node] = {}
+        if n.kind == "If" and children:
+            c, t, f = children
+            nodes.update(memo[_key(c)])
+            right = memo[_key(f)]
+            nodes.update({k: v for k, v in memo[_key(t)].items() if k in right})
+        else:
+            for child in children:
+                nodes.update(memo[_key(child)])
+        if (
+            n.ty.kind != "Fun"
+            and n.kind not in ("True", "False", "Var")
+            and (n.ctx or n.id in shared)
+        ):
+            nodes[key] = n
+        memo[key] = nodes
+    return memo[_key(root)]
 
 
 def _captures(node: Node, env: dict[int, _Value]) -> list[int]:
@@ -118,11 +130,15 @@ def _coords(n: Node, env: dict[int, tuple[int, ...]]) -> tuple[int, ...]:
 
 
 class _Budget:
-    def __init__(self, root: Node, max_dense: int, max_ops: int) -> None:
+    def __init__(
+        self, root: Node, max_dense: int, max_ops: int, shared: frozenset[int]
+    ) -> None:
         self.root = root
+        self.shared = shared
         self.dense = max_dense
         self.ops = max_ops
         self.used = 0
+        self.dense_buffers = 0
         self.buffers: list[Buffer] = []
 
     def reserve(self, n: int) -> None:
@@ -145,7 +161,7 @@ class _Scope:
         if self.budget.used > self.budget.ops:
             raise RumError(
                 "R0405",
-                f"plan needs at least {self.budget.used} operations, budget {self.budget.ops}",
+                f"plan needs at least {self.budget.used} operations, budget {self.budget.ops}; exceeded while emitting {op.tag} in a {self.budget.root.kind} term",
                 self.budget.root.span,
                 "Pass a function input or raise max_plan_ops.",
             )
@@ -183,6 +199,8 @@ class _Scope:
         for k in reversed(keys):
             ty = Type("Fun", env[k].ty, ty)
         self.budget.reserve(dim(ty))
+        self.budget.reserve(self.budget.dense_buffers + dim(ty))
+        self.budget.dense_buffers += dim(ty)
         entries: list[tuple[int, int]] = []
 
         def column(
@@ -201,7 +219,8 @@ class _Scope:
                     stride * dim(env[k].ty),
                 )
 
-        column(0, {}, 0, 1)
+        if dim(ty):
+            column(0, {}, 0, 1)
         name = f"matrix_{len(self.budget.buffers)}"
         self.budget.buffers.append(Buffer(name, shape(ty), tuple(sorted(entries))))
         value = self.emit(Op("ConstTensor", (), shape(ty), buf=name, ty=ty))
@@ -211,7 +230,7 @@ class _Scope:
 
     def expr(
         self, n: Node, env: dict[int, _Value], pending: tuple[_Value, ...] = ()
-    ) -> _Value:
+    ) -> Generator[_LowerTask, _Value, _Value]:
         if _key(n) in env:
             value = env[_key(n)]
         elif n.kind == "Var":
@@ -223,24 +242,60 @@ class _Scope:
             )
         elif n.kind == "App":
             fn, arg = n.children
-            return self.expr(fn, env, (self.expr(arg, env), *pending))
+            if (
+                fn.kind == "Var"
+                and arg.kind == "Fun"
+                and arg.children[0].kind == "Var"
+                and arg.binder == arg.children[0].binder
+                and arg.ty.arg is not None
+            ):
+                fn_value = yield (self, fn, env, ())
+                value = self.emit(
+                    Op(
+                        "TraceIdentity",
+                        (fn_value.ref,),
+                        shape(n.ty),
+                        index=dim(arg.ty.arg),
+                        ty=n.ty,
+                    )
+                )
+                for v in pending:
+                    value = self.apply(value, v)
+                return value
+            arg_value = yield (self, arg, env, ())
+            return (yield (self, fn, env, (arg_value, *pending)))
         elif n.kind == "Fun":
             if not pending:
                 return self.closure(n, env)
             assert n.binder is not None
-            return self.expr(n.children[0], {**env, n.binder: pending[0]}, pending[1:])
+            return (
+                yield (self, n.children[0], {**env, n.binder: pending[0]}, pending[1:])
+            )
         else:
             assert n.kind == "If"
             cond, left, right = n.children
-            selector = self.expr(cond, env)
+            selector = yield (self, cond, env, ())
             # Outermost shared subexpressions first, skipping their children.
-            shared = _must(right, env)
+            shared = _must(right, env, self.budget.shared)
             captures = dict(env)
             covered: set[int] = set()
-            for k, node in reversed(_must(left, env).items()):
-                if k in shared and k not in env and covered.isdisjoint(node.ctx):
-                    captures[k] = self.expr(node, env)
+            descendants: set[int] = set()
+            for k, node in reversed(_must(left, env, self.budget.shared).items()):
+                if (
+                    k in shared
+                    and k not in env
+                    and k not in descendants
+                    and covered.isdisjoint(node.ctx)
+                ):
+                    captures[k] = yield (self, node, env, ())
                     covered.update(node.ctx)
+                    todo = list(node.children)
+                    while todo:
+                        inner = todo.pop()
+                        ik = _key(inner)
+                        if ik not in descendants:
+                            descendants.add(ik)
+                            todo.extend(inner.children)
             keys = _captures(left, captures)
             assert set(keys) == set(_captures(right, captures))
             outer = tuple(captures[k] for k in keys) + pending
@@ -255,7 +310,7 @@ class _Scope:
                     for i, s in enumerate(signature)
                 )
                 local = dict(zip(keys, args[: len(keys)], strict=True))
-                answer = child.expr(branch, local, args[len(keys) :])
+                answer = yield (child, branch, local, args[len(keys) :])
                 branches.append(Region(signature, tuple(child.plan), answer.ref))
             return self.emit(
                 Op(
@@ -271,9 +326,19 @@ class _Scope:
         return value
 
 
+_LowerTask = tuple[_Scope, Node, dict[int, _Value], tuple[_Value, ...]]
+
+
 def lower(program: TypedProgram, max_dense: int, max_ops: int) -> Layout:
     normalized = normalize(program, max_dense_elems=max_dense, max_plan_ops=max_ops)
-    scope = _Scope(_Budget(normalized.root, max_dense, max_ops))
+    scope = _Scope(
+        _Budget(
+            normalized.root,
+            max_dense,
+            max_ops,
+            getattr(normalized, "shared", frozenset()),
+        )
+    )
     slots: list[Slot] = []
     args: list[_Value] = []
     ty = program.ty
@@ -286,7 +351,22 @@ def lower(program: TypedProgram, max_dense: int, max_ops: int) -> Layout:
         slots.append(Slot(name or f"arg{index}", ty.arg, shape(ty.arg)))
         args.append(scope.emit(Op("Input", (), shape(ty.arg), slot=index, ty=ty.arg)))
         ty = ty.result
-    out = scope.expr(normalized.root, {}, tuple(args))
+    stack = [scope.expr(normalized.root, {}, tuple(args))]
+    value: _Value | None = None
+    while stack:
+        try:
+            active = stack[-1]
+            owner, node, environment, pending = (
+                next(active) if value is None else active.send(value)
+            )
+        except StopIteration as step:
+            value = step.value
+            stack.pop()
+        else:
+            stack.append(owner.expr(node, environment, pending))
+            value = None
+    assert isinstance(value, _Value)
+    out = value
     scope.emit(Op("Output", (out.ref,), shape(ty), ty=ty))
     raw = Layout(
         RUM_IR_VERSION,
