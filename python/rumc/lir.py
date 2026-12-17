@@ -88,6 +88,7 @@ class Op:
     spec: str = ""
     ty: Type | None = None
     branches: tuple[Region, ...] = ()
+    columns: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,8 @@ def canonical(lay: Layout) -> bytes:
 
     def flat(op: Op) -> tuple[object, ...]:
         legacy = (op.tag, op.args, op.shape, op.slot, op.index, op.buf, op.spec)
+        if op.tag == "ContractStatic":
+            return (*legacy, str(op.ty), len(op.branches), op.columns)
         return (
             legacy
             if op.ty is None and not op.branches
@@ -248,7 +251,8 @@ def verify_lir(layout: Layout) -> None:
             uses.update(op.args)
             _check(
                 (op.tag in ("Input", "Param") or op.slot == -1)
-                and (op.tag in ("Basis", "TraceIdentity") or op.index == -1)
+                and (op.tag == "Basis" or op.index == -1)
+                and (op.tag == "ContractStatic" or not op.columns)
                 and (op.tag == "ConstTensor" or op.buf == "")
                 and (op.tag == "Einsum" or op.spec == "")
                 and (op.tag == "IfRegion" or not op.branches),
@@ -293,22 +297,22 @@ def verify_lir(layout: Layout) -> None:
                     len(args) == 1 and prod(args[0]) == prod(op.shape), "bad reshape"
                 )
                 _check(not typed or op.ty == refs[0].ty, "reshape changes type")
-            elif op.tag == "TraceIdentity":
+            elif op.tag == "ContractStatic":
                 fn = refs[0].ty if len(refs) == 1 else None
-                identity = fn.arg if fn is not None else None
                 _check(
                     typed
                     and fn is not None
-                    and identity is not None
-                    and identity.arg is not None
-                    and identity.arg == identity.result
+                    and fn.arg is not None
+                    and fn.arg.kind == "Fun"
                     and op.ty is not None
                     and fn.result == op.ty
                     and refs[0].shape == shape(fn)
                     and op.shape == shape(op.ty)
-                    and type(op.index) is int
-                    and op.index == dim(identity.arg),
-                    "invalid identity trace",
+                    and tuple(sorted(op.columns)) == op.columns
+                    and all(
+                        type(j) is int and 0 <= j < dim(fn.arg) for j in op.columns
+                    ),
+                    "invalid static contraction",
                 )
             elif op.tag == "Einsum":
                 _verify_spec(op.spec, args, op.shape)

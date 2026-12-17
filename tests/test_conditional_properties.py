@@ -9,6 +9,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from oracle.authors import load, translate
 from oracle.profiles import DIFFERENTIAL
+from rumc.normalize import normalize
 
 
 @st.composite
@@ -34,6 +35,13 @@ def programs(draw, *, closed=False):
             yes = term(right, depth - 1)
             no = term(right, depth - 1)
             return f"(if {pred} then {yes} else {no})"
+        if draw(st.booleans()):
+            # A function-typed conditional with a genuinely linear selector and argument.
+            pred = term(left, depth - 1)
+            a, b = f"z{next(fresh)}", f"z{next(fresh)}"
+            yes, no = term((a,), depth - 1), term((b,), depth - 1)
+            arg = term(right, depth - 1)
+            return f"((if {pred} then (fun {a}:Bool.{yes}) else (fun {b}:Bool.{no})) {arg})"
         parameter = f"z{next(fresh)}"
         body = term((*left, parameter), depth - 1)
         arg = term(right, depth - 1)
@@ -55,6 +63,7 @@ def _tables(source, width):
     program = rumc.check(source)
     term = translate(program.root, syntax)
     model = rumc.compile(program, dtype=torch.float64)
+    normal = normalize(program, max_dense_elems=2)
     table = []
     for bits in itertools.product((True, False), repeat=width):
         external = comp.compile(term)({})
@@ -70,10 +79,13 @@ def _tables(source, width):
         assert type(expected) in (syntax.VTrue, syntax.VFalse)
         bit = type(expected) is syntax.VTrue
         assert torch.equal(external.data.cpu(), _basis(bit))
-        value = rumc.evaluate(
-            program, [(rumc.VTrue if x else rumc.VFalse)() for x in bits]
+        args = [(rumc.VTrue if x else rumc.VFalse)() for x in bits]
+        expected_value = (rumc.VTrue if bit else rumc.VFalse)()
+        assert (
+            rumc.evaluate(program, args)
+            == rumc.evaluate(normal, args)
+            == expected_value
         )
-        assert value == (rumc.VTrue if bit else rumc.VFalse)()
         actual = model(*map(_basis, bits))
         assert actual.dtype == torch.float64 and torch.equal(actual, _basis(bit))
         table.append((bits, _basis(bit)))
@@ -89,9 +101,13 @@ def test_generated_closed_distinct(first, second):
         assert not torch.equal(model_a(), model_b())
 
 
-@given(programs())
+SIGNED = st.floats(-2, 2, allow_nan=False, allow_infinity=False)
+VEC = st.tuples(SIGNED, SIGNED)
+
+
+@given(programs(), st.data())
 @DIFFERENTIAL
-def test_generated_conditional_properties(case):
+def test_generated_conditional_properties(case, data):
     model, table = _tables(*case)
     points = tuple(
         torch.tensor(
@@ -114,18 +130,25 @@ def test_generated_conditional_properties(case):
     actual = model(*points)
     assert actual.dtype == torch.float64
     torch.testing.assert_close(actual, expectation(*points), rtol=1e-12, atol=1e-12)
-    for i, arg in enumerate(points):
-        zeroed = (*points[:i], torch.zeros_like(arg), *points[i + 1 :])
+    # An independently drawn signed background, two fresh vectors and
+    # independent coefficients for each tested slot; not probability inputs.
+    background = tuple(
+        torch.tensor(data.draw(VEC), dtype=torch.float64) for _ in points
+    )
+    for i in range(len(points)):
+
+        def at(replacement, i=i):
+            return model(*background[:i], replacement, *background[i + 1 :])
+
+        u = torch.tensor(data.draw(VEC), dtype=torch.float64)
+        v = torch.tensor(data.draw(VEC), dtype=torch.float64)
+        a, b = data.draw(st.tuples(SIGNED, SIGNED))
         torch.testing.assert_close(
-            model(*zeroed), torch.zeros_like(actual), rtol=0, atol=0
+            at(torch.zeros_like(u)), torch.zeros_like(actual), rtol=0, atol=0
         )
-        split = lambda replacement, i=i: (*points[:i], replacement, *points[i + 1 :])
-        u = torch.tensor([-0.125, 0.726234342343], dtype=torch.float64)
+        torch.testing.assert_close(at(a * u), a * at(u), rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(
-            model(*split(arg + u)),
-            model(*split(arg)) + model(*split(u)),
-            rtol=1e-12,
-            atol=1e-12,
+            at(a * u + b * v), a * at(u) + b * at(v), rtol=1e-12, atol=1e-12
         )
     assert torch.autograd.gradcheck(model, points)
     assert torch.autograd.gradgradcheck(model, points)

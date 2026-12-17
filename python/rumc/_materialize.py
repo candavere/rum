@@ -122,10 +122,15 @@ def execute(
             result = result.expand(batch + op.shape)
         elif op.tag == "ConstTensor":
             result = constants[op.buf].expand(batch + op.shape)
-        elif op.tag == "TraceIdentity":
-            width = op.index
-            matrix = values[op.args[0]].reshape(batch + (prod(op.shape), width, width))
-            result = matrix.diagonal(dim1=-2, dim2=-1).sum(-1).reshape(batch + op.shape)
+        elif op.tag == "ContractStatic":
+            matrix = values[op.args[0]]
+            if op.columns:
+                contracted = matrix[..., op.columns[0]]
+                for col in op.columns[1:]:
+                    contracted = contracted + matrix[..., col]
+            else:
+                contracted = matrix[..., :0].sum(-1)
+            result = contracted.reshape(batch + op.shape)
         elif op.tag == "Einsum":
             result = torch.einsum(op.spec, *(values[i] for i in op.args))
         elif op.tag == "Mix":

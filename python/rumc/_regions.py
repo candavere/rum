@@ -95,12 +95,12 @@ def _captures(node: Node, env: dict[int, _Value]) -> list[int]:
     return list(keys)
 
 
-def _coords(n: Node, env: dict[int, tuple[int, ...]]) -> tuple[int, ...]:
-    """Exact active coordinates for a finite function on basis arguments.
-
-    A linear closure may have multiple nonzero matrix entries; preserve sums
-    through application. Only used to materialize internal higher-order values.
-    """
+def _basis_step(
+    n: Node, env: dict[int, tuple[int, ...]], budget: _Budget
+) -> Generator[
+    tuple[Node, dict[int, tuple[int, ...]]], tuple[int, ...], tuple[int, ...]
+]:
+    budget.basis_step()
     if _key(n) in env:
         return env[_key(n)]
     if n.kind == "Var":
@@ -110,23 +110,50 @@ def _coords(n: Node, env: dict[int, tuple[int, ...]]) -> tuple[int, ...]:
         return (0 if n.kind == "True" else 1,)
     if n.kind == "If":
         cond, yes, no = n.children
-        return tuple(
-            k for i in _coords(cond, env) for k in _coords(yes if i == 0 else no, env)
-        )
+        axes = yield (cond, env)
+        out: list[int] = []
+        for i in axes:
+            out.extend((yield (yes if i == 0 else no, env)))
+        return tuple(out)
     if n.kind == "App":
         fn, arg = n.children
         cols = dim(arg.ty)
-        xs = _coords(arg, env)
-        return tuple(
-            row // cols for row in _coords(fn, env) for x in xs if row % cols == x
-        )
+        xs = yield (arg, env)
+        if not xs:
+            return ()
+        matrix = yield (fn, env)
+        budget.basis_step(len(matrix) * len(xs))
+        return tuple(row // cols for row in matrix for x in xs if row % cols == x)
     assert n.ty.arg is not None and n.binder is not None
+    if not dim(n.ty):
+        return ()
     cols = dim(n.ty.arg)
-    return tuple(
-        i * cols + j
-        for j in range(cols)
-        for i in _coords(n.children[0], {**env, n.binder: (j,)})
-    )
+    budget.basis_step(cols)
+    entries: list[int] = []
+    for j in range(cols):
+        rows = yield (n.children[0], {**env, n.binder: (j,)})
+        entries.extend(i * cols + j for i in rows)
+    return tuple(entries)
+
+
+def _coords(
+    n: Node, env: dict[int, tuple[int, ...]], budget: _Budget
+) -> tuple[int, ...]:
+    """Evaluate only nonzero entries, without a Python recursion limit."""
+    stack = [_basis_step(n, env, budget)]
+    value: tuple[int, ...] | None = None
+    while stack:
+        try:
+            task = stack[-1]
+            node, bindings = next(task) if value is None else task.send(value)
+        except StopIteration as done:
+            value = done.value
+            stack.pop()
+        else:
+            stack.append(_basis_step(node, bindings, budget))
+            value = None
+    assert isinstance(value, tuple)
+    return value
 
 
 class _Budget:
@@ -138,8 +165,19 @@ class _Budget:
         self.dense = max_dense
         self.ops = max_ops
         self.used = 0
+        self.basis_ops = 0
         self.dense_buffers = 0
         self.buffers: list[Buffer] = []
+
+    def basis_step(self, count: int = 1) -> None:
+        self.basis_ops += count
+        if self.basis_ops > self.ops:
+            raise RumError(
+                "R0405",
+                f"closure coordinate evaluation exceeded {self.ops} steps",
+                self.root.span,
+                "Pass a function input or raise max_plan_ops.",
+            )
 
     def reserve(self, n: int) -> None:
         if n > self.dense:
@@ -207,7 +245,7 @@ class _Scope:
             i: int, bound: dict[int, tuple[int, ...]], offset: int, stride: int
         ) -> None:
             if i == len(keys):
-                for row in _coords(n, bound):
+                for row in _coords(n, bound, self.budget):
                     entries.append((row * stride + offset, 1))
                 return
             k = keys[i]
@@ -242,21 +280,16 @@ class _Scope:
             )
         elif n.kind == "App":
             fn, arg = n.children
-            if (
-                fn.kind == "Var"
-                and arg.kind == "Fun"
-                and arg.children[0].kind == "Var"
-                and arg.binder == arg.children[0].binder
-                and arg.ty.arg is not None
-            ):
+            if arg.ty.kind == "Fun" and not arg.ctx and dim(arg.ty) > self.budget.dense:
+                columns = tuple(sorted(_coords(arg, {}, self.budget)))
                 fn_value = yield (self, fn, env, ())
                 value = self.emit(
                     Op(
-                        "TraceIdentity",
+                        "ContractStatic",
                         (fn_value.ref,),
                         shape(n.ty),
-                        index=dim(arg.ty.arg),
                         ty=n.ty,
+                        columns=columns,
                     )
                 )
                 for v in pending:
@@ -266,6 +299,15 @@ class _Scope:
             return (yield (self, fn, env, (arg_value, *pending)))
         elif n.kind == "Fun":
             if not pending:
+                body = n.children[0]
+                if body.kind == "App":
+                    f, x = body.children
+                    if (
+                        x.kind == "Var"
+                        and x.binder == n.binder
+                        and n.binder not in f.ctx
+                    ):
+                        return (yield (self, f, env, ()))
                 return self.closure(n, env)
             assert n.binder is not None
             return (

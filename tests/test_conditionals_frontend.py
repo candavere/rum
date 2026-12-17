@@ -4,9 +4,6 @@ import itertools
 from dataclasses import replace
 
 import pytest
-from hypothesis import given
-from hypothesis import strategies as st
-from oracle.profiles import DIFFERENTIAL
 from rumc import (
     Diagnostic,
     IrViolation,
@@ -193,35 +190,6 @@ def test_deep_shared_graph_and_budget():
         normalize(p, max_dense_elems=2, max_plan_ops=15)
     assert exc.value.code == "R0405"
     assert "15" in exc.value.message and exc.value.span and exc.value.hint
-
-
-@DIFFERENTIAL
-@given(
-    st.lists(
-        st.tuples(st.booleans(), st.booleans(), st.booleans()), min_size=1, max_size=20
-    )
-)
-def test_conditional_composition(levels):
-    body = "x"
-    expected = True
-    for selector, a, b in levels:
-
-        def branch(name, negate):
-            term = f"if {name} then false else true" if negate else name
-            return f"(fun {name}:Bool.{term})"
-
-        body = f"(if {str(selector).lower()} then {branch('a', a)} else {branch('b', b)}) ({body})"
-        expected ^= a if selector else b
-    p = check("def a:Bool->Bool=fun x:Bool." + body)
-    for bound in (2, 4):
-        n = normalize(p, max_dense_elems=bound)
-        verify_tir(n)
-        assert p.ty == n.ty
-        assert (
-            evaluate(n, [VTrue()])
-            == evaluate(p, [VTrue()])
-            == (VTrue() if expected else VFalse())
-        )
 
 
 def test_nested_grammar():

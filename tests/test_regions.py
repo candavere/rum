@@ -283,3 +283,42 @@ def test_identity_argument_is_factored_below_dense_limit():
     b = torch.tensor([0.2, 0.6])
     h = torch.arange(8.0).reshape(2, 4)
     torch.testing.assert_close(m(b, h), b.sum() * (h[:, 0] + h[:, 3]))
+
+
+def test_nonidentity_internal_closure_factors_at_low_dense_budget():
+    source = """def t: Bool -> ((Bool -> Bool) -> Bool) -> Bool =
+      fun b:Bool. fun h:(Bool -> Bool)->Bool.
+      if b then h (fun x:Bool. if x then true else false)
+      else h (fun y:Bool. if y then false else true)"""
+    model = rumc.compile(source, max_dense_elems=2)
+    b = torch.tensor([0.25, 0.75])
+    x = torch.arange(8.0).reshape(2, 4)
+    assert torch.equal(
+        model(b, x), b[0] * (x[:, 0] + x[:, 3]) + b[1] * (x[:, 1] + x[:, 2])
+    )
+    assert "ContractStatic" in model.lir()
+
+
+def test_deep_internal_closure_basis_evaluation():
+    depth = 1100
+    expr = "if true then " * depth + "x" + " else x" * depth
+    src = (
+        "def deep: ((Bool -> Bool) -> Bool) -> Bool = fun h: (Bool -> Bool) -> Bool. h (fun x:Bool. "
+        + expr
+        + ")"
+    )
+    x = torch.arange(8.0).reshape(2, 4)
+    for limit in [2, 4]:
+        model = rumc.compile(src, max_dense_elems=limit)
+        assert torch.equal(model(x), x[:, 0] + x[:, 3])
+
+
+def test_eta_expanded_function_preserves_factoring():
+    src = """def t: Bool -> ((Bool -> Bool) -> Bool) -> (Bool -> Bool) -> Bool =
+      fun b:Bool. fun h:(Bool -> Bool) -> Bool. fun g:Bool -> Bool.
+      if b then h (fun x:Bool. g x) else h g"""
+    model = rumc.compile(src, max_dense_elems=2)
+    b = torch.tensor([0.25, 0.75])
+    h = torch.arange(8.0).reshape(2, 4)
+    g = torch.arange(4.0).reshape(2, 2)
+    assert torch.equal(model(b, h, g), h @ g.flatten())
