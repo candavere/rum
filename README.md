@@ -59,7 +59,8 @@ branch. In the guard, a definite hazard returns `[0, g_true + g_false]`
 returns the go input.
 
 In an iteration, the count must have type `Nat`. The base and body must
-have the same type, and the body may use only its iteration variable.
+have the same type. The iteration variable is the only linear variable the
+body may use. The body can also call declared external functions.
 For a basis count `k`, the result is the body applied `k` times to the base.
 For a soft count, its coordinates weight all those results, including the
 base at coordinate zero. Nat results of different lengths are zero-padded

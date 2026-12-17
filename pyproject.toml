@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rumc"
 version = "0.1.0.dev0"
-description = "Compile typed linear Boolean functions to differentiable PyTorch modules"
+description = "Compile typed Rum programs to differentiable PyTorch modules"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
