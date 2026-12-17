@@ -17,7 +17,16 @@ from string import ascii_letters
 from blake3 import blake3
 
 from .errors import RumError
-from .frontend import BOOL, NAT, Node, Type, TypedProgram, verify_tir
+from .frontend import (
+    BOOL,
+    NAT,
+    HoleSpec,
+    Node,
+    Type,
+    TypedProgram,
+    valid_hole,
+    verify_tir,
+)
 
 RUM_IR_VERSION = 1
 _U64 = (1 << 64) - 1
@@ -118,7 +127,7 @@ class Layout:
     output: Slot
     buffers: tuple[Buffer, ...]
     plan: tuple[Op, ...]
-    holes: tuple[str, ...]
+    holes: tuple[HoleSpec, ...]
     hash: str
     # Derived by shape analysis for a closed Nat result. The symbolic LIR
     # and its content hash do not depend on this cached query.
@@ -180,7 +189,7 @@ def canonical(lay: Layout) -> bytes:
         sig(lay.output),
         [(b.name, b.shape, b.entries) for b in lay.buffers],
         [flat(op) for op in lay.plan],
-        lay.holes,
+        [(h.name, str(h.in_type), str(h.out_type)) for h in lay.holes],
     )
     return lay.version.to_bytes(4, "little") + payload(fields) + nested(lay.plan)
 
@@ -212,13 +221,30 @@ def _verify_spec(spec: str, args: list[Shape], result: Shape) -> None:
     _check(all(n == 2 for n in counts.values()), "unpaired tensor wires")
 
 
+def _calls_hole(region: Region) -> bool:
+    stack = [region]
+    while stack:
+        for op in stack.pop().plan:
+            if op.tag == "Hole":
+                return True
+            stack.extend(op.branches)
+    return False
+
+
 def verify_lir(layout: Layout) -> None:
     _check(
-        type(layout.version) is int
-        and layout.version == RUM_IR_VERSION
-        and not layout.holes,
+        type(layout.version) is int and layout.version == RUM_IR_VERSION,
         "unknown layout",
     )
+    declared: set[str] = set()
+    for h in layout.holes:
+        _check(
+            valid_hole(h) and h.name not in declared,
+            "invalid or duplicate hole signature",
+        )
+        declared.add(h.name)
+        shape(h.in_type)
+        shape(h.out_type)
     _check(
         all(s.shape == shape(s.ty) for s in (*layout.inputs, layout.output)),
         "incorrect signature",
@@ -272,7 +298,7 @@ def verify_lir(layout: Layout) -> None:
             args = [r.shape for r in refs]
             uses.update(op.args)
             _check(
-                (op.tag in ("Input", "Param") or op.slot == -1)
+                (op.tag in ("Input", "Param", "Hole") or op.slot == -1)
                 and (op.tag == "Basis" or op.index == -1)
                 and (op.tag == "ContractStatic" or not op.columns)
                 and type(op.spine) is int
@@ -312,6 +338,20 @@ def verify_lir(layout: Layout) -> None:
                     f"bad slot %{i}",
                 )
                 slots.append(op.slot)
+            elif op.tag == "Hole":
+                _check(
+                    type(op.slot) is int and 0 <= op.slot < len(layout.holes),
+                    f"bad hole index %{i}",
+                )
+                spec = layout.holes[op.slot]
+                _check(
+                    len(refs) == 1
+                    and refs[0].ty == spec.in_type
+                    and refs[0].shape == shape(spec.in_type)
+                    and op.ty == spec.out_type
+                    and op.shape == shape(spec.out_type),
+                    f"bad hole signature for {spec.name} at %{i}",
+                )
             elif op.tag == "Basis" and op.ty == NAT:
                 _check(
                     not args and type(op.index) is int and 0 <= op.index < _U64,
@@ -334,7 +374,10 @@ def verify_lir(layout: Layout) -> None:
                     and op.shape == shape(op.ty)
                     and len(op.branches) == 1
                     and len(set(op.args)) == len(op.args)
-                    and any(ref.ty == NAT for ref in refs),
+                    and (
+                        any(ref.ty == NAT for ref in refs)
+                        or _calls_hole(op.branches[0])
+                    ),
                     "invalid function region",
                 )
                 assert (
@@ -380,7 +423,10 @@ def verify_lir(layout: Layout) -> None:
                     (body.plan, body.params, body.result, body.params[0], True)
                 )
                 if op.buf:
-                    _check(op.ty != NAT and op.buf in data, "invalid iteration powers")
+                    _check(
+                        op.ty != NAT and op.buf in data and not _calls_hole(body),
+                        "invalid iteration powers",
+                    )
                     dims = data[op.buf].shape
                     _check(
                         len(dims) == 3
@@ -595,6 +641,8 @@ def verify_lir(layout: Layout) -> None:
 
 def show(layout: Layout) -> str:
     lines = [f"rumc ir {layout.version} {layout.hash}"]
+    for h in layout.holes:
+        lines.append(f"extern {h.name} : {Type('Fun', h.in_type, h.out_type)}")
 
     tasks: list[tuple[str, int, Op] | str] = [
         ("", i, op) for i, op in reversed(list(enumerate(layout.plan)))
@@ -613,6 +661,8 @@ def show(layout: Layout) -> str:
             "Einsum": op.spec,
             "Unfold": f"powers={op.buf} cycle={op.cycle}" if op.buf else "",
         }.get(op.tag, "")
+        if op.tag == "Hole":
+            detail = layout.holes[op.slot].name
         refs = ", ".join(f"%{j}" for j in op.args)
         lines.append(f"{indent}%{i} = {op.tag}({refs}) {detail} : {op.shape}")
         labels = (
@@ -654,6 +704,11 @@ def make_layout(
         raw = lower(program, max_dense_elems, max_plan_ops, max_nat_support)
         return finish(raw, max_nat_support, max_dense_elems, max_plan_ops)
 
+    if program.externs:
+        from .normalize import expose_inputs
+
+        program = expose_inputs(program)
+        return region_layout()
     types = list(program.types)
     visited: set[Type] = set()
     while types:

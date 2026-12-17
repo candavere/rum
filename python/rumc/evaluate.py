@@ -38,8 +38,11 @@ class VClosure:
     fn: Node
     captured: tuple[tuple[int, Value], ...]
 
+    holes: tuple[tuple[str, Callable[[Value], Value]], ...] = ()
+
     def __call__(self, value: Value) -> Value:
-        return _run(*_enter(self, value))
+        result = _enter(self, value)
+        return _run(*result) if isinstance(result, tuple) else result
 
 
 Value = VTrue | VFalse | VNat | VVec | VClosure
@@ -59,29 +62,48 @@ def _type(value: object) -> Type:
     )
 
 
-def _enter(fn: Value, value: Value) -> tuple[Node, dict[int, Value]]:
+@dataclass(frozen=True, slots=True)
+class _Scope:
+    bindings: dict[int, Value]
+    holes: tuple[tuple[str, Callable[[Value], Value]], ...]
+
+
+def _enter(fn: Value, value: Value) -> tuple[Node, _Scope] | Value:
     if not isinstance(fn, VClosure):
         raise TypeError("cannot apply a non-function value")
     if _type(value) != fn.fn.ty.arg:
         raise TypeError(f"expected {fn.fn.ty.arg}, found {_type(value)}")
+    if fn.fn.kind == "Extern":
+        name = fn.fn.name
+        assert name is not None
+        result = dict(fn.holes)[name](value)
+        if _type(result) != fn.fn.ty.result:
+            raise TypeError(
+                f"extern {name} expected result {fn.fn.ty.result}, found {_type(result)}"
+            )
+        return result
     if fn.fn.binder is None:
         raise RumEvalError("function is missing a binder")
     env = dict(fn.captured)
     env[fn.fn.binder] = value
-    return fn.fn.children[0], env
+    return fn.fn.children[0], _Scope(env, fn.holes)
 
 
-def _run(root: Node, bindings: dict[int, Value]) -> Value:
+def _run(root: Node, bindings: _Scope) -> Value:
     # Iteration's continuation holds the remaining count, not an unrolled
     # stack of applications. No Python recursion or artificial Nat cutoff.
-    work: list[tuple[Node, dict[int, Value], str, int]] = [(root, bindings, "visit", 0)]
+    work: list[tuple[Node, _Scope, str, int]] = [(root, bindings, "visit", 0)]
     values: list[Value] = []
     while work:
         node, env, action, remaining = work.pop()
         if action == "apply":
             arg, fn = values.pop(), values.pop()
-            body, scope = _enter(fn, arg)
-            work.append((body, scope, "visit", 0))
+            target = _enter(fn, arg)
+            if isinstance(target, tuple):
+                body, scope = target
+                work.append((body, scope, "visit", 0))
+            else:
+                values.append(target)
         elif action == "succ":
             operand = values.pop()
             if not isinstance(operand, VNat):
@@ -92,15 +114,20 @@ def _run(root: Node, bindings: dict[int, Value]) -> Value:
             if not isinstance(count, VNat):
                 raise RumEvalError(f"non-Nat count at node {node.id}")
             work.extend(
-                ((node, {}, "step", count.n), (node.children[1], env, "visit", 0))
+                ((node, env, "step", count.n), (node.children[1], env, "visit", 0))
             )
         elif action == "step":
             if remaining:
                 assert node.binder is not None
                 work.extend(
                     (
-                        (node, {}, "step", remaining - 1),
-                        (node.children[2], {node.binder: values.pop()}, "visit", 0),
+                        (node, env, "step", remaining - 1),
+                        (
+                            node.children[2],
+                            _Scope({node.binder: values.pop()}, env.holes),
+                            "visit",
+                            0,
+                        ),
                     )
                 )
         elif action == "select":
@@ -115,24 +142,26 @@ def _run(root: Node, bindings: dict[int, Value]) -> Value:
         elif node.kind in ("Zero", "Numeral"):
             values.append(VNat(int(node.name or "0")))
         elif node.kind == "Succ":
-            work.extend(((node, {}, "succ", 0), (node.children[0], env, "visit", 0)))
+            work.extend(((node, env, "succ", 0), (node.children[0], env, "visit", 0)))
         elif node.kind == "Iter":
             work.extend(((node, env, "count", 0), (node.children[0], env, "visit", 0)))
         elif node.kind == "Var":
-            if node.binder is None or node.binder not in env:
+            if node.binder is None or node.binder not in env.bindings:
                 raise RumEvalError(f"unbound variable at node {node.id}")
-            values.append(env[node.binder])
+            values.append(env.bindings[node.binder])
         elif node.kind == "True":
             values.append(VTrue())
         elif node.kind == "False":
             values.append(VFalse())
-        elif node.kind == "Fun":
-            values.append(VClosure(node, tuple((k, env[k]) for k in node.ctx)))
+        elif node.kind in ("Fun", "Extern"):
+            values.append(
+                VClosure(node, tuple((k, env.bindings[k]) for k in node.ctx), env.holes)
+            )
         elif node.kind == "App":
             fn_node, arg_node = node.children
             work.extend(
                 (
-                    (node, {}, "apply", 0),
+                    (node, env, "apply", 0),
                     (arg_node, env, "visit", 0),
                     (fn_node, env, "visit", 0),
                 )
@@ -148,13 +177,27 @@ def evaluate(
     *,
     holes: Mapping[str, Callable[[Value], Value]] | None = None,
 ) -> Value:
-    if holes:
-        raise ValueError("this program declares no holes")
+    """Evaluate the source with explicit, deterministic functions for its externs.
+
+    Programs with externs go beyond the papers' theorems, including when
+    external functions run inside an iteration.
+    """
     try:
         verify_tir(program)
     except IrViolation as err:
         raise RumEvalError(str(err)) from err
-    result = _run(program.root, {})
+    supplied = dict(holes or {})
+    names = {spec.name for spec in program.externs}
+    if names != supplied.keys():
+        raise ValueError(
+            f"missing holes: {sorted(names - supplied.keys())}; extra holes: {sorted(supplied.keys() - names)}"
+        )
+    for name, function in supplied.items():
+        if not callable(function):
+            raise TypeError(f"extern {name} must be callable")
+    result = _run(program.root, _Scope({}, tuple(supplied.items())))
     for arg in args:
-        result = _run(*_enter(result, arg))
+        if not isinstance(result, VClosure):
+            raise TypeError("cannot apply a non-function value")
+        result = result(arg)
     return result

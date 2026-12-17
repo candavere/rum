@@ -1,0 +1,15 @@
+--- a/python/rumc/_materialize.py
++++ b/python/rumc/_materialize.py
+@@ -208,11 +208,11 @@
+             )
+     elif out.shape[-1] != prod(shape):
+         raise RumLinkError(
+             f"hole {binding.name} expected {(n, prod(shape))}, found {tuple(out.shape)}"
+         )
+-    if binding.normalize:
++    if False:
+         out = torch.softmax(out, dim=-1)
+     return out.reshape(batch + ((out.shape[-1],) if shape == (-1,) else shape))
+
+
+ def execute(

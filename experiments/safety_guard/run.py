@@ -117,6 +117,7 @@ def run(*, device, seed, steps, revision):
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
         "device": str(dev),
+        "gpu": torch.cuda.get_device_name(dev) if dev.type == "cuda" else None,
         "config": {
             "steps": steps,
             "lr": 0.02,

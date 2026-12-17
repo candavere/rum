@@ -1,26 +1,29 @@
-"""Frozen modules built from typed linear functions."""
+"""Compiled modules and weight modes for typed linear functions."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from math import prod
-from typing import Any
+from math import prod, sqrt
+from typing import Any, Literal
 
 import torch
 from torch import Tensor, nn
 
-from ._materialize import Device, execute, materialize, validate_pair
-from ._store import DEFAULT_STORE, BufferStore
+from ._materialize import Binding, Device, execute, materialize, validate_pair
+from ._store import BufferStore
 from .errors import (
     CertificateError,
     RumDeviceError,
     RumError,
+    RumLinkError,
     RumModeError,
     RumShapeError,
 )
 from .frontend import Program, TypedProgram, check
-from .lir import Slot, make_layout, show
+from .lir import Layout, Slot, make_layout, show
+
+Mode = Literal["frozen", "trainable", "type_only"]
 
 
 @dataclass(frozen=True)
@@ -37,16 +40,18 @@ class CompiledModule(nn.Module):
     """The frozen compiled weights compute the program in true-first coordinates.
 
     Each input must be either unbatched or carry one consistent leading batch
-    axis. This implementation accepts the closed Boolean, vector, Nat and function language.
+    axis. Programs declaring externs go beyond the papers' theorems because
+    holes are opaque neural maps. Bind these programs with link before use.
     """
 
     _target: Tensor
+    _mode: Mode
 
     def __init__(
         self,
         program: TypedProgram | Program | str,
         *,
-        mode: str = "frozen",
+        mode: Mode = "frozen",
         device: Device = "cpu",
         dtype: torch.dtype = torch.float32,
         max_dense_elems: int = 1 << 24,
@@ -59,10 +64,10 @@ class CompiledModule(nn.Module):
         store: BufferStore | None = None,
     ) -> None:
         super().__init__()
-        if mode != "frozen" or pinning != "none" or generator is not None or elaborate:
+        if pinning != "none" or elaborate:
             raise RumModeError(
-                "only strict frozen programs are supported",
-                "Use frozen mode, no pinning or generator, and elaborate=False.",
+                "pinning and elaboration are not supported",
+                'Use pinning="none" and elaborate=False.',
             )
         typed = program if isinstance(program, TypedProgram) else check(program)
         self._layout = make_layout(
@@ -76,7 +81,7 @@ class CompiledModule(nn.Module):
             self._layout,
             device=device,
             dtype=dtype,
-            store=DEFAULT_STORE if store is None else store,
+            store=BufferStore() if store is None else store,
         )
         self._ops = plan.ops
         self._signature = Signature(self._layout.inputs, self._layout.output)
@@ -87,14 +92,105 @@ class CompiledModule(nn.Module):
         for name, tensor in plan.constants.items():
             self.register_buffer(name, tensor, persistent=True)
 
+        self._mode = "frozen"
+        self.set_mode(mode, generator=generator)
+
+    @property
+    def mode(self) -> Mode:
+        return self._mode
+
+    def set_mode(self, mode: Mode, *, generator: torch.Generator | None = None) -> None:
+        """Switch all compiled weights together. Optimizers need new parameter lists.
+
+        Not thread-safe. Only one set_mode may run at a time per process,
+        including across modules sharing a BufferStore. Freezing restores
+        the compiled values. type_only requires an explicit CPU generator.
+        """
+        if mode not in ("frozen", "trainable", "type_only"):
+            raise RumModeError(f"unknown weight mode {mode!r}")
+        if mode == "type_only":
+            if (
+                not isinstance(generator, torch.Generator)
+                or generator.device.type != "cpu"
+            ):
+                raise RumModeError("type_only needs an explicit CPU torch.Generator")
+        elif generator is not None:
+            raise RumModeError(f"mode {mode!r} does not use a generator")
+        if mode == self._mode:
+            return
+
+        # Commit only after all allocations, conversions, and registrations
+        # have succeeded. Leave caller-owned RNG state unchanged on failure.
+        buffers = self._buffers.copy()
+        parameters = self._parameters.copy()
+        if mode in ("frozen", "trainable"):
+            plan = materialize(
+                self._layout,
+                device=self._target.device,
+                dtype=self._target.dtype,
+                store=BufferStore(),
+            )
+            for name in self._names:
+                if mode == "frozen":
+                    parameters.pop(name)
+                    buffers[name] = plan.constants[name]
+                else:
+                    buffers.pop(name, None)
+                    parameters[name] = nn.Parameter(
+                        plan.constants[name].detach().clone()
+                    )
+        else:
+            rng = generator.clone_state() if generator is not None else None
+            for name in self._names:
+                ref: Tensor = getattr(self, name)
+                if rng is not None:
+                    scale = sqrt(max(1, ref.shape[-1])) if ref.ndim > 1 else 1.0
+                    sample = torch.randn(
+                        ref.shape, device="cpu", dtype=torch.float64, generator=rng
+                    )
+                    value = (sample / scale).to(dtype=ref.dtype).to(device=ref.device)
+                else:
+                    value = ref.detach().clone()
+                buffers.pop(name, None)
+                parameters[name] = nn.Parameter(value)
+            if generator is not None and rng is not None:
+                generator.set_state(rng.get_state())
+        self._buffers = buffers
+        self._parameters = parameters
+        self._mode = mode
+
     @property
     def signature(self) -> Signature:
         return self._signature
+
+    @property
+    def layout(self) -> Layout:
+        return self._layout
+
+    @property
+    def target(self) -> Tensor:
+        return self._target
+
+    @property
+    def max_dense_elems(self) -> int:
+        return self._budget
+
+    @property
+    def max_nat_support(self) -> int:
+        return self._nat_limit
 
     def lir(self) -> str:
         return show(self._layout)
 
     def forward(self, *args: Tensor) -> Tensor:
+        if self._layout.holes:
+            raise RumLinkError(
+                "unbound externs: " + ", ".join(h.name for h in self._layout.holes),
+                "Call link with one module per extern.",
+            )
+        return self.run_bound(args, ())
+
+    def run_bound(self, args: tuple[Tensor, ...], holes: tuple[Binding, ...]) -> Tensor:
         slots = self._signature.inputs
         if len(args) != len(slots):
             raise RumShapeError(f"expected {len(slots)} inputs, found {len(args)}")
@@ -127,7 +223,9 @@ class CompiledModule(nn.Module):
                     f"found {tuple(x.shape)}"
                 )
         constants = {name: getattr(self, name) for name in self._names}
-        return execute(self._ops, args, constants, anchor, batch, self._nat_limit)
+        return execute(
+            self._ops, args, constants, anchor, batch, self._nat_limit, holes
+        )
 
     def _apply(
         self, fn: Callable[[Tensor], Tensor], recurse: bool = True
@@ -137,7 +235,10 @@ class CompiledModule(nn.Module):
         except (AssertionError, RuntimeError, TypeError) as exc:
             raise RumDeviceError(f"cannot move compiled buffers: {exc}") from exc
         validate_pair(probe.device, probe.dtype)
-        # There are no child modules or trainable parameters in a frozen plan.
+        if self._mode != "frozen":
+            super()._apply(fn, recurse=recurse)  # pyright: ignore[reportUnknownMemberType]
+            return self
+        # Frozen buffers may also be referenced by another module.
         # Build replacements before swapping so a failed allocation is harmless.
         updated = {name: fn(getattr(self, name)) for name in self._names}
         self._target = probe
@@ -149,7 +250,20 @@ class CompiledModule(nn.Module):
         self, destination: dict[str, Any], prefix: str, keep_vars: bool
     ) -> None:
         for name in self._names:
-            destination[prefix + name] = getattr(self, name).clone()
+            value: Tensor = getattr(self, name)
+            destination[prefix + name] = (
+                value if keep_vars else value.detach()
+            ).clone()
+        destination[prefix + "_extra_state"] = self.get_extra_state()
+
+    def get_extra_state(self) -> dict[str, object]:
+        return {"mode": self._mode, "hash": self._layout.hash}
+
+    def set_extra_state(self, state: dict[str, object]) -> None:
+        if state != self.get_extra_state():
+            raise CertificateError(
+                "compiled layout or weight mode differs from saved state"
+            )
 
     def _load_from_state_dict(
         self,
@@ -163,11 +277,29 @@ class CompiledModule(nn.Module):
     ) -> None:
         # Frozen loads are comparisons only, including under a parent module.
         expected = {prefix + name for name in self._names}
+        expected.add(prefix + "_extra_state")
         actual = {name for name in state_dict if name.startswith(prefix)}
         if expected != actual:
             raise CertificateError(
-                f"frozen state keys differ: {sorted(expected ^ actual)}"
+                f"compiled state keys differ: {sorted(expected ^ actual)}"
             )
+        self.set_extra_state(state_dict[prefix + "_extra_state"])
+        if self._mode != "frozen":
+            replacements: list[tuple[Tensor, Tensor]] = []
+            for name in self._names:
+                current: Tensor = getattr(self, name)
+                weight = state_dict[prefix + name]
+                if (
+                    not isinstance(weight, Tensor)
+                    or weight.shape != current.shape
+                    or weight.layout != torch.strided
+                ):
+                    raise CertificateError(f"invalid parameter {prefix + name}")
+                replacements.append((current, weight.detach().to(current, copy=True)))
+            with torch.no_grad():
+                for param, value in replacements:
+                    param.copy_(value)
+            return
         fresh = materialize(
             self._layout,
             device=self._target.device,
@@ -187,6 +319,8 @@ class CompiledModule(nn.Module):
 
     def to_dense(self) -> Tensor:
         """Return the tensor in output-first, reversed curried argument order."""
+        if self._layout.holes:
+            raise RumLinkError("a plan with unbound externs has no dense tensor")
         slots = self.signature.inputs
         if slots and any(s.ty.kind == "Nat" for s in (*slots, self.signature.output)):
             raise RumError(

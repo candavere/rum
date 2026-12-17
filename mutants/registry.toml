@@ -138,3 +138,94 @@ killed_by = "tests/test_nat_author_differential.py::test_iter_captured_outer_rej
 target = "python/rumc/frontend.py"
 patch = "iter-allows-capture.patch"
 description = "Skip the explicit check for outer linear captures in an iteration step"
+
+[[mutant]]
+id = "hole-unchecked"
+killed_by = "tests/test_link_oracles.py::test_determinism_probe_required"
+target = "python/rumc/linker.py"
+patch = "hole-unchecked.patch"
+description = "Bind an external module without checking its eval behavior"
+
+[[mutant]]
+id = "hole-fed-slot"
+killed_by = "tests/test_extern_language.py::test_multilinear_argument_reachability"
+target = "python/rumc/normalize.py"
+patch = "hole-fed-slot.patch"
+description = "Treat all arguments to external maps as multilinear inputs"
+
+[[mutant]]
+id = "hole-state-origin"
+killed_by = "tests/test_link_oracles.py::test_fixed_hole_linearity"
+target = "python/rumc/normalize.py"
+patch = "hole-state-origin.patch"
+description = "Mark the count rather than the initial state as flowing into the body"
+
+[[mutant]]
+id = "mode-partial"
+killed_by = "tests/test_link_runtime_modes.py::test_switch_failure_after_first_weight_preserves_module_and_generator"
+target = "python/rumc/module.py"
+patch = "mode-partial.patch"
+description = "Register the first new parameter before the remaining allocations succeed"
+
+[[mutant]]
+id = "mode-global-draw"
+killed_by = "tests/test_link_runtime_modes.py::test_explicit_local_rng_no_global_draw"
+target = "python/rumc/module.py"
+patch = "mode-global-draw.patch"
+description = "Draw type-only values from the global generator"
+
+[[mutant]]
+id = "hole-empty-nat"
+killed_by = "tests/test_link_runtime.py::test_nat_shapes_softmax_and_empty_batches"
+target = "python/rumc/_materialize.py"
+patch = "hole-empty-nat.patch"
+description = "Discard natural support when the batch is empty"
+
+[[mutant]]
+id = "hole-no-softmax"
+killed_by = "tests/test_link_runtime.py::test_nat_shapes_softmax_and_empty_batches"
+target = "python/rumc/_materialize.py"
+patch = "hole-no-softmax.patch"
+description = "Leave Boolean and natural coordinates unnormalized when softmax was requested"
+
+[[mutant]]
+id = "hole-toggle"
+killed_by = "tests/test_link_runtime.py::test_toggle_state_rejected_even_when_two_calls_cancel"
+target = "python/rumc/linker.py"
+patch = "hole-toggle.patch"
+description = "Inspect eval state only after the second call"
+
+[[mutant]]
+id = "hole-probe-budget"
+killed_by = "tests/test_link_runtime.py::test_link_probe_width_is_bounded_independently_of_nat"
+target = "python/rumc/linker.py"
+patch = "hole-probe-budget.patch"
+description = "Allocate the external shape probe without checking the feature budget"
+
+[[mutant]]
+id = "hole-iter-fold"
+killed_by = "tests/test_link_runtime.py::test_fold_only_opaque_free_iter_subterms"
+target = "python/rumc/_nat.py"
+patch = "hole-iter-fold.patch"
+description = "Fold an iteration whose body contains an opaque call"
+
+[[mutant]]
+id = "hole-closure-order"
+killed_by = "tests/test_link_oracles.py::test_bound_closure_columns_and_captured_extern"
+target = "python/rumc/_encode.py"
+patch = "hole-closure-order.patch"
+description = "Reverse the Boolean basis for a closure with an external binding"
+
+[[mutant]]
+id = "trainable-random-start"
+killed_by = "tests/test_link_runtime_modes.py::test_type_only_to_trainable_uses_compiled_weights"
+target = "python/rumc/module.py"
+patch = "trainable-random-start.patch"
+description = "Initialize trainable weights from the randomized control"
+
+[[mutant]]
+id = "hole-container-state"
+killed_by = "tests/test_link_runtime.py::test_nested_state_update_rejected_without_mutating_caller"
+target = "python/rumc/linker.py"
+patch = "hole-container-state.patch"
+description = "Ignore state stored in Python containers"

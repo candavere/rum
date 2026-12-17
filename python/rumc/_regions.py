@@ -252,6 +252,8 @@ class _Budget:
         self.power_elems = 0
         self.power_ops = 0
         self.buffers: list[Buffer] = []
+        self.holes: dict[str, int] = {}
+        self.external: dict[int, bool] = {}
         self._nat: dict[int, bool] = {}
         self.has_nat(root)
 
@@ -271,6 +273,9 @@ class _Budget:
                 self.check_support(int(node.name or "0") + 1)
             if node.kind == "Iter" and node.ty.kind == "Fun":
                 dim(node.ty)  # Its state passes between explicit invocations.
+            self.external[key] = node.kind == "Extern" or any(
+                self.external[_key(child)] for child in node.children
+            )
             self._nat[key] = node.ty == NAT or any(
                 self._nat[_key(c)] for c in node.children
             )
@@ -455,6 +460,36 @@ class _Scope:
         elif n.kind == "Var":
             assert n.binder is not None
             value = env[n.binder]
+        elif n.kind == "Extern":
+            assert (
+                n.name is not None and n.ty.arg is not None and n.ty.result is not None
+            )
+            index = self.budget.holes[n.name]
+            domain, codomain = n.ty.arg, n.ty.result
+            if pending:
+                value = self.emit(
+                    Op(
+                        "Hole",
+                        (pending[0].ref,),
+                        shape(codomain),
+                        slot=index,
+                        ty=codomain,
+                    )
+                )
+                pending = pending[1:]
+            else:
+                # A finite first-class function crosses a tensor boundary.
+                # Build its columns at invocation time, not from a test link.
+                param = Slot("arg", domain, shape(domain))
+                child = _Scope(self.budget)
+                x = child.emit(Op("Param", (), param.shape, slot=0, ty=domain))
+                y = child.emit(
+                    Op("Hole", (x.ref,), shape(codomain), slot=index, ty=codomain)
+                )
+                graph = Region((param,), tuple(child.plan), y.ref)
+                value = self.emit(
+                    Op("LambdaRegion", (), shape(n.ty), ty=n.ty, branches=(graph,))
+                )
         elif n.kind in ("True", "False"):
             value = self.emit(
                 Op("Basis", (), (2,), index=0 if n.kind == "True" else 1, ty=BOOL)
@@ -502,7 +537,9 @@ class _Scope:
             # Static coordinate tables only exist for finite inputs. If a
             # term depends on an open Nat, compute its value directly instead
             # of indexing a fictitious finite basis for its capture.
-            if any(env[k].ty == NAT for k in _captures(arg, env)):
+            if self.budget.external[_key(n)] or any(
+                env[k].ty == NAT for k in _captures(arg, env)
+            ):
                 dynamic = yield (self, arg, env, ())
                 return (yield (self, fn, env, (dynamic, *pending)))
             if (
@@ -566,7 +603,7 @@ class _Scope:
                 # capture may have a varying support. Introduce an explicit
                 # scope for its columns, binding the formal argument last.
                 keys = _captures(n, env)
-                if any(env[k].ty == NAT for k in keys):
+                if self.budget.external[_key(n)] or any(env[k].ty == NAT for k in keys):
                     assert n.ty.arg is not None and n.binder is not None
                     result_shape = shape(n.ty)
                     self.budget.reserve(prod(result_shape))
@@ -659,6 +696,43 @@ class _Scope:
 _LowerTask = tuple[_Scope, Node, dict[int, _Value], tuple[_Value, ...]]
 
 
+def _literal_weights(budget: _Budget, root: tuple[Op, ...]) -> tuple[Op, ...]:
+    """Store finite branch literals as weights when the full set fits.
+
+    A compact basis index remains valid when the budget is tight. Nat
+    literals are symbolic, and iteration has its own constant folding pass.
+    """
+    if budget.has_nat(budget.root):
+        return root
+    plans = [root]
+    count = 0
+    for plan in plans:
+        for op in plan:
+            plans.extend(region.plan for region in op.branches)
+            if op.tag == "Basis" and op.ty == BOOL:
+                count += 1
+    if count == 0 or budget.dense_buffers + 2 * count > budget.dense:
+        return root
+    converted: dict[int, tuple[Op, ...]] = {}
+    for plan in reversed(plans):
+        ops: list[Op] = []
+        for op in plan:
+            if op.tag == "Basis" and op.ty == BOOL:
+                name = f"literal_{len(budget.buffers)}"
+                budget.buffers.append(Buffer(name, op.shape, ((op.index, 1),)))
+                op = Op("ConstTensor", (), op.shape, buf=name, ty=BOOL)
+            elif op.branches:
+                op = replace(
+                    op,
+                    branches=tuple(
+                        replace(r, plan=converted[id(r.plan)]) for r in op.branches
+                    ),
+                )
+            ops.append(op)
+        converted[id(plan)] = tuple(ops)
+    return converted[id(root)]
+
+
 def lower(
     program: TypedProgram, max_dense: int, max_ops: int, max_nat_support: int = 4096
 ) -> Layout:
@@ -672,6 +746,7 @@ def lower(
             max_nat_support,
         )
     )
+    scope.budget.holes = {h.name: i for i, h in enumerate(program.externs)}
     slots: list[Slot] = []
     args: list[_Value] = []
     ty = program.ty
@@ -701,13 +776,14 @@ def lower(
     assert isinstance(value, _Value)
     out = value
     scope.emit(Op("Output", (out.ref,), shape(ty), ty=ty))
+    plan = _literal_weights(scope.budget, tuple(scope.plan))
     raw = Layout(
         RUM_IR_VERSION,
         tuple(slots),
         Slot("result", ty, shape(ty)),
         tuple(scope.budget.buffers),
-        tuple(scope.plan),
-        (),
+        plan,
+        program.externs,
         "",
     )
     layout = replace(raw, hash=blake3(canonical(raw)).hexdigest())

@@ -20,6 +20,7 @@ from .frontend import (
     BOOL,
     NAT,
     Diagnostic,
+    HoleSpec,
     IrViolation,
     Node,
     Program,
@@ -30,12 +31,13 @@ from .frontend import (
     pretty,
     verify_tir,
 )
-from .normalize import normalize
+from .normalize import multilinear_slots, normalize
 
 __version__ = "0.1.0.dev0"
 
 if TYPE_CHECKING:
     from ._store import BufferStore
+    from .linker import LinkedModule, link
     from .lir import make_layout, verify_lir
     from .module import CompiledModule, compile
 
@@ -46,7 +48,9 @@ __all__ = [
     "CertificateError",
     "CompiledModule",
     "Diagnostic",
+    "HoleSpec",
     "IrViolation",
+    "LinkedModule",
     "Node",
     "Program",
     "RumBoundsError",
@@ -69,7 +73,9 @@ __all__ = [
     "decode",
     "encode",
     "evaluate",
+    "link",
     "make_layout",
+    "multilinear_slots",
     "normalize",
     "parse",
     "pretty",
@@ -83,6 +89,10 @@ def __getattr__(name: str) -> Any:
         from .module import CompiledModule, compile
 
         globals().update(CompiledModule=CompiledModule, compile=compile)
+    elif name in ("link", "LinkedModule"):
+        from .linker import LinkedModule, link
+
+        globals().update(link=link, LinkedModule=LinkedModule)
     elif name == "BufferStore":
         from ._store import BufferStore
 

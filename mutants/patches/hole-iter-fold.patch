@@ -1,0 +1,10 @@
+--- a/python/rumc/_nat.py
++++ b/python/rumc/_nat.py
+@@ -228,7 +228,6 @@
+             closed.append(
+                 op.tag not in ("Input", "Param", "Hole")
+                 and all(closed[i] for i in op.args)
+-                and not any(id(branch.plan) in opaque for branch in op.branches)
+             )
+             f = _Fact()
+             if op.tag == "Param":

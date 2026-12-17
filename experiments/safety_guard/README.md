@@ -4,7 +4,7 @@ From the repository root with the package installed, run:
 
     python experiments/safety_guard/run.py --device cuda
 
-For a smoke run use `--device cpu`. For a source archive without Git metadata supply `--revision` with its full tested commit SHA. The command writes `results/safety_guard.json` with its configuration, seed, software versions, device type, wall time, and measurements.
+For a smoke run use `--device cpu`. For a source archive without Git metadata supply `--revision` with its full tested commit SHA. The command writes `results/safety_guard.json` with its configuration, seed, environment, wall time, and measurements.
 
 The first scalar denotes hazard evidence and the second denotes a requested action. The label is go only if the hazard evidence is nonpositive and the request is positive. Coordinates are uniform on [-1, 1) for training and in-distribution evaluation. Both coordinates are uniform on [1.5, 2.5) for the hazard-plus-strong-request stress set. Go is coordinate zero. Rates use argmax decisions, not mean probabilities.
 

@@ -1,0 +1,11 @@
+--- a/python/rumc/normalize.py
++++ b/python/rumc/normalize.py
+@@ -442,7 +442,7 @@
+             assert node.binder is not None
+             origins[node.binder] = node.children[1].ctx
+         if node.kind == "App" and node.children[0].kind == "Extern":
+-            pending.extend(node.children[1].ctx)
++            pass
+         stack.extend(node.children)
+     exempt: set[int] = set()
+     while pending:

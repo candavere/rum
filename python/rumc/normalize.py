@@ -98,7 +98,7 @@ def normalize(
     names: dict[int, str] = {}
     binder_types: dict[int, Type] = {}
     shared: set[int] = set()
-    reserved: set[str] = set()
+    reserved = {spec.name for spec in program.externs}
     pending = [program.root]
     while pending:
         node = pending.pop()
@@ -138,6 +138,7 @@ def normalize(
     reductions: dict[tuple[int, int, int], Node] = {}
     growth: dict[int, int] = {}
     sites: dict[int, Node] = {}
+    opaque: set[int] = set()
 
     def spend(site: Node) -> None:
         nonlocal work
@@ -170,7 +171,9 @@ def normalize(
             ty,
             binder,
             tuple(child.id for child in children),
-            site.id if kind in ("App", "If", "Succ", "Iter", "Numeral") else None,
+            site.id
+            if kind in ("App", "If", "Succ", "Iter", "Numeral", "Extern")
+            else None,
         )
         if key in arena:
             return arena[key]
@@ -221,11 +224,13 @@ def normalize(
             names[binder]
             if binder is not None
             else site.name
-            if kind == "Numeral"
+            if kind in ("Numeral", "Extern")
             else None,
             children,
         )
         next_id += 1
+        if kind == "Extern" or any(child.id in opaque for child in children):
+            opaque.add(result.id)
         arena[key] = result
         memo[(result.id, ())] = result
         return result
@@ -278,7 +283,11 @@ def normalize(
                 values.append(reductions[pair])
                 continue
             beta = fn.kind == "Fun" and fn.binder is not None
-            commute = fn.kind == "If" and _too_large(fn.ty, max_dense_elems)
+            # A branch may be nonlinear. Apply it to the argument before
+            # combining the outputs rather than sampling its basis columns.
+            commute = fn.kind == "If" and (
+                fn.id in opaque or _too_large(fn.ty, max_dense_elems)
+            )
             tasks.append(_RememberApp(pair, site, fn, arg, beta or commute))
             if (
                 (beta or commute)
@@ -334,3 +343,111 @@ def normalize(
     )
     verify_tir(result)
     return result
+
+
+def expose_inputs(program: TypedProgram) -> TypedProgram:
+    """Make implicit curried inputs explicit before analyzing opaque calls.
+
+    A result such as `if b then f else g` may select nonlinear functions.
+    Give each branch the actual argument rather than first converting those
+    functions to a matrix of basis outputs.
+    """
+    prefix: list[Node] = []
+    tail = program.root
+    while tail.kind == "Fun":
+        prefix.append(tail)
+        tail = tail.children[0]
+    if tail.ty.kind != "Fun":
+        return program
+    nodes: set[int] = set()
+    names = {h.name for h in program.externs}
+    binder = 0
+    todo = [program.root]
+    while todo:
+        node = todo.pop()
+        if node.id in nodes:
+            continue
+        nodes.add(node.id)
+        if node.binder is not None:
+            binder = max(binder, node.binder + 1)
+        if node.name:
+            names.add(node.name)
+        todo.extend(node.children)
+    index = max(nodes) + 1
+    params: list[tuple[Type, int, str]] = []
+    current = tail
+    while current.ty.arg is not None and current.ty.result is not None:
+        name = f"arg{len(prefix) + len(params)}"
+        while name in names:
+            name += "_"
+        names.add(name)
+        params.append((current.ty, binder, name))
+        arg = Node(index, "Var", current.ty.arg, (binder,), tail.span, binder, name)
+        current = Node(
+            index + 1,
+            "App",
+            current.ty.result,
+            (*current.ctx, binder),
+            tail.span,
+            children=(current, arg),
+        )
+        index += 2
+        binder += 1
+    for ty, slot, name in reversed(params):
+        current = Node(
+            index, "Fun", ty, current.ctx[:-1], tail.span, slot, name, (current,)
+        )
+        index += 1
+    for parent in reversed(prefix):
+        current = replace(parent, children=(current,))
+    result = replace(program, root=current)
+    verify_tir(result)
+    return result
+
+
+def multilinear_slots(program: TypedProgram) -> tuple[int, ...]:
+    """Return input indices that never flow through an external argument.
+
+    This is a structural condition, independent of the bound modules. A
+    linear module may preserve linearity in more slots than this analysis
+    guarantees. Programs with externs are beyond the papers' theorems.
+    """
+    verify_tir(program)
+    if not program.externs:
+        ty = program.ty
+        width = 0
+        while ty.result is not None:
+            width += 1
+            ty = ty.result
+        return tuple(range(width))
+    body = normalize(expose_inputs(program)).root
+    inputs: list[int] = []
+    while body.kind == "Fun":
+        assert body.binder is not None
+        inputs.append(body.binder)
+        body = body.children[0]
+
+    # The state reads the base, not the count. Repeated applications can
+    # therefore feed base dependencies through a hole in a nested body.
+    origins: dict[int, tuple[int, ...]] = {}
+    pending: list[int] = []
+    seen: set[int] = set()
+    stack = [body]
+    while stack:
+        node = stack.pop()
+        if node.id in seen:
+            continue
+        seen.add(node.id)
+        if node.kind == "Iter":
+            assert node.binder is not None
+            origins[node.binder] = node.children[1].ctx
+        if node.kind == "App" and node.children[0].kind == "Extern":
+            pending.extend(node.children[1].ctx)
+        stack.extend(node.children)
+    exempt: set[int] = set()
+    while pending:
+        key = pending.pop()
+        if key not in exempt:
+            exempt.add(key)
+            pending.extend(origins.get(key, ()))
+    return tuple(i for i, key in enumerate(inputs) if key not in exempt)

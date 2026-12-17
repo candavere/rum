@@ -1,0 +1,11 @@
+--- a/python/rumc/module.py
++++ b/python/rumc/module.py
+@@ -123,7 +123,7 @@
+         # have succeeded. Leave caller-owned RNG state unchanged on failure.
+         buffers = self._buffers.copy()
+         parameters = self._parameters.copy()
+-        if mode in ("frozen", "trainable"):
++        if mode == "frozen":
+             plan = materialize(
+                 self._layout,
+                 device=self._target.device,

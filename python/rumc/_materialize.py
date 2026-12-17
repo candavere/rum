@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from math import prod
+from typing import NamedTuple
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from ._store import BufferStore
-from .errors import RumDeviceError, RumShapeError
+from .errors import RumDeviceError, RumLinkError, RumShapeError
 from .lir import Buffer, Layout, Op
 
 Device = str | torch.device
@@ -171,6 +172,49 @@ def _power_sum(
     return torch.einsum("...k,...ki->...i", weights, states).reshape(batch + op.shape)
 
 
+class Binding(NamedTuple):
+    name: str
+    module: nn.Module
+    normalize: bool
+
+
+def _invoke(
+    binding: Binding,
+    arg: Tensor,
+    shape: tuple[int, ...],
+    batch: tuple[int, ...],
+    limit: int,
+) -> Tensor:
+    # Even unbatched calls have a batch of one at the module boundary.
+    # Do not expose compiled buffers or another region's inputs to in-place ops.
+    n = batch[0] if batch else 1
+    x = arg.flatten(start_dim=len(batch))
+    if not batch:
+        x = x.unsqueeze(0)
+    out = binding.module(x.clone())
+    if not isinstance(out, Tensor) or out.ndim != 2 or out.shape[0] != n:
+        found = tuple(out.shape) if isinstance(out, Tensor) else type(out).__name__
+        raise RumLinkError(
+            f"hole {binding.name} expected batch {n} and one feature axis, found {found}"
+        )
+    if out.device != x.device or out.dtype != x.dtype:
+        raise RumDeviceError(
+            f"hole {binding.name} expected {x.device} {x.dtype}, found {out.device} {out.dtype}"
+        )
+    if shape == (-1,):
+        if not 1 <= out.shape[-1] <= limit:
+            raise RumShapeError(
+                f"hole {binding.name} expected Nat support 1..{limit}, found {out.shape[-1]}"
+            )
+    elif out.shape[-1] != prod(shape):
+        raise RumLinkError(
+            f"hole {binding.name} expected {(n, prod(shape))}, found {tuple(out.shape)}"
+        )
+    if binding.normalize:
+        out = torch.softmax(out, dim=-1)
+    return out.reshape(batch + ((out.shape[-1],) if shape == (-1,) else shape))
+
+
 def execute(
     ops: tuple[Op, ...],
     inputs: tuple[Tensor, ...],
@@ -178,6 +222,7 @@ def execute(
     anchor: Tensor,
     batch: tuple[int, ...],
     limit: int = 4096,
+    holes: tuple[Binding, ...] = (),
 ) -> Tensor:
     """Run the linear fragment. No data-dependent host decisions."""
     values: list[Tensor] = []
@@ -219,6 +264,8 @@ def execute(
             result = (
                 (indices == op.index).to(anchor.dtype).expand(batch + (op.index + 1,))
             )
+        elif op.tag == "Hole":
+            result = _invoke(holes[op.slot], values[op.args[0]], op.shape, batch, limit)
         elif op.tag == "Shift":
             operand = values[op.args[0]]
             if operand.shape[-1] >= limit:
@@ -256,7 +303,13 @@ def execute(
                         .expand(batch + domain)
                     )
                     column = execute(
-                        graph.plan, (*outer, arg), constants, anchor, batch, limit
+                        graph.plan,
+                        (*outer, arg),
+                        constants,
+                        anchor,
+                        batch,
+                        limit,
+                        holes,
                     )
                     columns.append(column.flatten(start_dim=len(batch)))
                 result = torch.stack(columns, dim=-1)

@@ -1,0 +1,11 @@
+--- a/python/rumc/linker.py
++++ b/python/rumc/linker.py
+@@ -96,7 +96,7 @@
+                     raise RumLinkError(f"hole {spec.name} updates state in eval mode")
+                 return value
+
+-            first = run().clone()
++            first = candidate(x.clone()).clone()
+             second = run()
+             if (
+                 not torch.equal(first, second)

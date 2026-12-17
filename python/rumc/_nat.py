@@ -183,15 +183,21 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
 
     raw = _fit_powers(raw, dense)
 
-    # A linked graph needs separate purity evidence. The current verifier
-    # rejects holes; this pass must not silently evaluate one if called alone.
+    # The result of an opaque map depends on its eventual link, even
+    # when all the arguments of the map are closed terms.
     scopes = [raw.plan]
-    pure = not raw.holes
     for scope in scopes:
-        for item in scope:
-            if item.tag == "Hole":
-                pure = False
-            scopes.extend(region.plan for region in item.branches)
+        scopes.extend(branch.plan for op in scope for branch in op.branches)
+    opaque: set[int] = set()
+    for scope in reversed(scopes):
+        if any(
+            op.tag == "Hole" or any(id(b.plan) in opaque for b in op.branches)
+            for op in scope
+        ):
+            opaque.add(id(scope))
+    # If externs are declared without any call site, no typed call graph
+    # witnesses their dependencies. Skip this optional optimization.
+    can_fold = not raw.holes or bool(opaque)
     stored = {b.name: b for b in raw.buffers}
     folds: dict[int, _Coords] = {}
     work = 0
@@ -222,6 +228,7 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
             closed.append(
                 op.tag not in ("Input", "Param", "Hole")
                 and all(closed[i] for i in op.args)
+                and not any(id(branch.plan) in opaque for branch in op.branches)
             )
             f = _Fact()
             if op.tag == "Param":
@@ -333,7 +340,7 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
                 # zero/one buffer. Preserve its exact run-time contraction.
                 f = _Fact(f.length)
             if (
-                pure
+                can_fold
                 and closed[-1]
                 and op.ty != NAT
                 and f.coords is not None
@@ -363,6 +370,8 @@ def finish(raw: Layout, limit: int, dense: int, max_ops: int) -> Layout:
             stack.append(inspect(*task))
             result = None
     if raw.output.ty == NAT and not raw.inputs:
+        if raw.holes and (result is None or result.length is None):
+            return raw
         if result is None or result.length is None:
             raise RumError("IE0001", "unknown support for a closed Nat result")
         raw = replace(raw, nat_output_support=result.length)

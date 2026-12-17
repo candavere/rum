@@ -24,14 +24,14 @@ python -m rumc lir examples/parity.rum
 ```
 
 Pass one JSON argument per parameter. The Boolean axis is **[true, false]**:
-true is `[1,0]` and false is `[0,1]`.
+true is `[1,0]`, false is `[0,1]`.
 Matrices use `[output,input]`. Give every input the same optional leading batch
 size. Nat inputs can have different support lengths even in the same call.
 For CUDA, install the corresponding PyTorch 2.10 CUDA build and pass
 `--device cuda`. With no device argument the CLI uses CPU.
 
 At a Nat input, an integer such as `501` is shorthand for a one-hot vector
-with the coordinate at index 501 set. A JSON array provides the actual
+with its 501st zero-based coordinate set. A JSON array provides the actual
 coordinates, so `[0,1]` represents 1 and `[0,0,1,0]` represents 2 with one
 extra zero. The parity example returns `[1.0,0.0]` for 501 (odd) or
 approximately `[0.7,0.3]` for the soft vector above. The addition example
@@ -78,34 +78,22 @@ Exceeding it gives `R0404` when known at compile time or
 can be used internally but cannot cross a boundary that requires a finite
 function matrix (`R0403`).
 
-This development build does not yet support externs, automatic copy and
-discard, trainable modes, certificates or a proof of compiler correctness.
+Use [the Python API](docs/api.md) to link externs and select a weight mode.
+Automatic copy and discard, certificates, and a proof of compiler correctness
+are not available.
 Numerical agreement on tests is not a proof. The synthetic guard experiment
 does not establish safety in a real system. Soft inputs are not checked for
 calibration. MIT license.
 
 ## Development checks
 
-Use Python 3.12, Git and uv on Linux x86-64. The lockfile separates the CPU
-and CUDA 12.8 PyTorch builds. Use `just check-cpu` for the CPU profile:
+Use Python 3.12, Git and uv. Install the CPU dependencies and run the checks:
 
 ```sh
-uv sync --locked --python 3.12 --extra cpu --group dev --group test
-RUM_PROFILE=ci just check-cpu
+uv sync --locked --extra cpu --group dev --group test
+just check-cpu
 ```
 
-For CUDA tests on Linux with a CUDA-capable GPU:
-
-```sh
-uv sync --locked --python 3.12 --extra cu128 --group dev --group test
-RUM_PROFILE=ci just check-cuda
-```
-
-The CUDA check requires a working device and does not count unavailable CUDA
-or omitted device tests as a pass. Without `just`, run
-`RUM_PROFILE=ci uv run --no-sync python tools/run_checks.py --target cuda`
-(or `--target cpu` for the CPU profile). The commands record results in
-`results/cuda.jsonl` and `results/cpu.jsonl`, respectively. The mutation
-runner checks a clean baseline, then applies each registered patch in
-isolation and requires the named test to detect it. CPU results do not
-qualify as CUDA validation.
+For CUDA checks, install the CUDA dependencies with `--extra cu128` instead of
+`--extra cpu`, then run `just check` on a system with a working CUDA device.
+The CUDA tests fail if the device is unavailable.

@@ -205,7 +205,7 @@ def test_nested_grammar():
 
 
 def test_linear_figure_6a():
-    # Check expected output ordering for this guard example.
+    # Shared branch fixture.
     assert _code("def fig:Bool->Bool=fun x: Bool. if x then false else x") == "R0201"
 
 

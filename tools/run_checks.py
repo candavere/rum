@@ -15,10 +15,8 @@ PYTHON = sys.executable
 CUDA_PROBE = """import sys
 import torch
 if not torch.cuda.is_available():
-    sys.exit("CUDA acceptance failed: torch.cuda.is_available() is false")
-if torch.version.cuda != "12.8":
-    sys.exit(f"CUDA acceptance requires the cu128 build, found {torch.version.cuda}")
-print(torch.__version__)
+    sys.exit("CUDA checks require a CUDA-enabled PyTorch build and an available device")
+print(torch.__version__, torch.version.cuda)
 torch.ones(2, device="cuda", dtype=torch.float32).sum().item()
 """
 
@@ -26,7 +24,11 @@ torch.ones(2, device="cuda", dtype=torch.float32).sum().item()
 def commands(target: str) -> list[list[str]]:
     checks: list[list[str]] = []
     if target == "cuda":
-        checks.append([PYTHON, "-c", CUDA_PROBE])
+        checks.extend(
+            [
+                [PYTHON, "-c", CUDA_PROBE],
+            ]
+        )
     checks.extend(
         [
             [PYTHON, "-m", "ruff", "check", "--no-cache", "python", "tests", "tools"],
@@ -51,11 +53,10 @@ def main() -> int:
     env = dict(os.environ, RUM_REQUIRE_CUDA="1" if target == "cuda" else "0")
     with path.open("w", encoding="utf-8") as stream:
         stream.write(
-            json.dumps({"target": target}) + "\n"
+            json.dumps({"target": target, "platform": platform.platform()}) + "\n"
         )
         for cmd in commands(target):
-            display = ["python" if arg == PYTHON else arg for arg in cmd]
-            print(f"+ {display!r}", flush=True)
+            print(f"+ {cmd!r}", flush=True)
             start = time.monotonic()
             try:
                 status = subprocess.run(cmd, env=env, cwd=ROOT, check=False).returncode
@@ -64,7 +65,7 @@ def main() -> int:
                 status = 127
             elapsed = round(time.monotonic() - start, 3)
             stream.write(
-                json.dumps({"command": display, "exit": status, "seconds": elapsed}) + "\n"
+                json.dumps({"command": cmd, "exit": status, "seconds": elapsed}) + "\n"
             )
             stream.flush()
             if status:

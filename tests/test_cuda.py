@@ -165,3 +165,127 @@ def test_cuda_nat_capture_and_no_sync(src, request):
             torch.cuda.set_sync_debug_mode(previous)
         for actual in checked:
             torch.testing.assert_close(actual, gold, rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+def test_type_only_device_replay():
+    cpu = rumc.compile(
+        "def yes: Bool = true",
+        mode="type_only",
+        generator=torch.Generator(device="cpu").manual_seed(124),
+    )
+    gpu = rumc.compile(
+        "def yes: Bool = true",
+        mode="type_only",
+        device="cuda",
+        generator=torch.Generator(device="cpu").manual_seed(124),
+    )
+    assert torch.equal(cpu(), gpu().cpu())
+    gpu.set_mode("frozen")
+    with pytest.raises(rumc.RumModeError, match="R0703"):
+        gpu.set_mode("type_only", generator=torch.Generator(device="cuda"))
+    assert gpu.mode == "frozen" and not list(gpu.parameters())
+
+
+_LINKED_ITER = """extern h:Vec[4]->Vec[4]
+def repeat:Nat->Vec[4]->Vec[4]=fun n:Nat.fun x:Vec[4].
+iter n {zero=>x;succ y=>h y}"""
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("batch", [1, 3, 128])
+def test_cuda_linked_matrix_and_replay(dtype, batch):
+    x = torch.arange(batch * 4, dtype=dtype, device="cuda").reshape(batch, 4)
+    n = torch.tensor([0.125, 0.25, 0.625], device="cuda", dtype=dtype).expand(batch, 3)
+    hole = torch.nn.Linear(4, 4, bias=False)
+    with torch.no_grad():
+        hole.weight.copy_(torch.eye(4).flip(0))
+        module = rumc.link(_LINKED_ITER, {"h": hole}, device="cuda", dtype=dtype).eval()
+        result = module(n, x)
+        assert result.dtype == dtype and result.device == x.device
+        torch.testing.assert_close(result, 0.75 * x + 0.25 * x.flip(-1))
+        module.load_state_dict(module.state_dict())
+        assert torch.equal(result, module(n, x))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_cuda_type_only_replay(dtype):
+    source = "def neg:Bool->Bool=fun b:Bool.if b then false else true"
+
+    def weights(device):
+        module = rumc.compile(
+            source,
+            mode="type_only",
+            device=device,
+            dtype=dtype,
+            generator=torch.Generator(device="cpu").manual_seed(73),
+        )
+        params = tuple(p.detach().cpu() for p in module.parameters())
+        assert len(params) == 2 and all(p.dtype == dtype for p in params)
+        return params
+
+    rng = torch.Generator(device="cpu").manual_seed(73)
+    reference = tuple(
+        torch.randn(2, device="cpu", dtype=torch.float64, generator=rng).to(dtype)
+        for _ in range(2)
+    )
+    first = weights("cuda")
+    second = weights("cuda")
+    for a, b, expected in zip(first, second, reference, strict=True):
+        assert torch.equal(a, b)
+        assert torch.equal(a, expected)
+    if dtype in (torch.float32, torch.float64):
+        for a, b in zip(first, weights("cpu"), strict=True):
+            assert torch.equal(a, b)
+    else:
+        with pytest.raises(rumc.RumDeviceError, match="R0702"):
+            weights("cpu")
+
+
+def _traceable_hole(kind):
+    nn = torch.nn
+    if kind == "linear":
+        return nn.Linear(4, 4)
+    if kind == "mlp":
+        return nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 4))
+    return nn.Sequential(
+        nn.Unflatten(1, (1, 2, 2)),
+        nn.Conv2d(1, 2, 1),
+        nn.ReLU(),
+        nn.Conv2d(2, 1, 1),
+        nn.Flatten(),
+    )
+
+
+@pytest.mark.parametrize("kind", ["linear", "mlp", "conv"])
+@torch.no_grad()
+def test_cuda_linked_capture_no_sync(kind, request):
+    request.addfinalizer(torch._dynamo.reset)
+    torch._dynamo.reset()
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(5)
+        hole = _traceable_hole(kind)
+    model = rumc.link(_LINKED_ITER, {"h": hole}, device="cuda").eval()
+    compiled = torch.compile(model, fullgraph=True, dynamic=False)
+    for length in (1, 3, 7):
+        count = torch.arange(1, length + 1, device="cuda", dtype=torch.float32).expand(
+            3, -1
+        )
+        count = count / count.sum(-1, keepdim=True)
+        x = torch.linspace(0.0, 1.0, 12, device="cuda").reshape(3, 4)
+        state = x
+        expected = count[:, :1] * state
+        for i in range(1, length):
+            state = hole(state)
+            expected = expected + count[:, i : i + 1] * state
+        exported = torch.export.export(model, (count, x)).module()
+        compiled(count, x)
+        exported(count, x)
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            actual = (model(count, x), compiled(count, x), exported(count, x))
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+        for output in actual:
+            torch.testing.assert_close(output, expected)

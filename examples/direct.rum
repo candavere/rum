@@ -1,0 +1,3 @@
+extern to_one : Vec[784] -> Vec[784]
+def direct : Bool -> Vec[784] -> Vec[784] =
+  fun b: Bool. fun x: Vec[784]. if b then x else to_one x

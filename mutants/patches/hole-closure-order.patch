@@ -1,0 +1,11 @@
+--- a/python/rumc/_encode.py
++++ b/python/rumc/_encode.py
+@@ -233,7 +233,7 @@
+     for i in range(width):
+         arg: Value
+         if ty.arg == BOOL:
+-            arg = VTrue() if i == 0 else VFalse()
++            arg = VFalse() if i == 0 else VTrue()
+         elif ty.arg.kind == "Vec":
+             arg = VVec(tuple(float(i == k) for k in range(width)))
+         else:

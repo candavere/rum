@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
 from .errors import RumError
 
@@ -141,6 +142,19 @@ class Expr:
         return True
 
 
+class HoleSpec(NamedTuple):
+    name: str
+    in_type: Type
+    out_type: Type
+
+
+@dataclass(frozen=True, slots=True)
+class ExternDecl:
+    name: str
+    ty: Type
+    span: Span = field(compare=False)
+
+
 @dataclass(frozen=True, slots=True)
 class Program:
     name: str
@@ -150,6 +164,7 @@ class Program:
     filename: str = field(compare=False)
     span: Span = field(compare=False)
     type_span: Span = field(compare=False)
+    externs: tuple[ExternDecl, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +189,7 @@ class TypedProgram:
     types: tuple[Type, ...]
     contexts: tuple[tuple[int, ...], ...]
     shared: frozenset[int] = frozenset()
+    externs: tuple[HoleSpec, ...] = ()
 
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
@@ -231,6 +247,16 @@ def _tokens(source: str, filename: str) -> Iterator[_Token]:
 
 def _identifier(word: str) -> bool:
     return word not in _WORDS and _IDENT.fullmatch(word) is not None
+
+
+def valid_hole(spec: object) -> bool:
+    return (
+        isinstance(spec, HoleSpec)
+        and type(spec.name) is str
+        and _identifier(spec.name)
+        and type(spec.in_type) is Type
+        and type(spec.out_type) is Type
+    )
 
 
 class _Parser:
@@ -435,7 +461,14 @@ class _Parser:
 
 def parse(source: str, *, filename: str = "<input>") -> Program:
     p = _Parser(source, filename)
-    start = p.take("def").span.start
+    start = p.token.span.start
+    decls: list[ExternDecl] = []
+    while p.token.value == "extern":
+        p.take("extern")
+        external = p.take("identifier")
+        p.take(":")
+        decls.append(ExternDecl(external.value, p.type_expr(), external.span))
+    p.take("def")
     name = p.take("identifier").value
     p.take(":")
     type_start = p.token.span.start
@@ -445,11 +478,17 @@ def parse(source: str, *, filename: str = "<input>") -> Program:
     root = p.term()
     if p.token.value:
         raise p.expected("end of input")
-    return Program(name, ty, root, source, filename, p.span(start), type_span)
+    return Program(
+        name, ty, root, source, filename, p.span(start), type_span, tuple(decls)
+    )
 
 
 def pretty(program: Program | TypedProgram) -> str:
-    out = [f"def {program.name} : {program.ty} = "]
+    out: list[str] = []
+    for d in program.externs:
+        ty = d.ty if isinstance(d, ExternDecl) else Type("Fun", d.in_type, d.out_type)
+        out.append(f"extern {d.name} : {ty}\n")
+    out.append(f"def {program.name} : {program.ty} = ")
     stack: list[Expr | Node | str] = [program.root]
     while stack:
         term = stack.pop()
@@ -492,7 +531,9 @@ class _Binding:
     span: Span
 
 
-def _resolve(root: Expr) -> list[tuple[Expr, _Binding | None]]:
+def _resolve(
+    root: Expr, externs: dict[str, ExternDecl]
+) -> list[tuple[Expr, _Binding | None]]:
     """Resolve lexical references first; return a postorder stream for typing."""
     scope: dict[str, _Binding] = {}
     order: list[tuple[Expr, _Binding | None]] = []
@@ -512,6 +553,18 @@ def _resolve(root: Expr) -> list[tuple[Expr, _Binding | None]]:
                 )
             )
             continue
+        if name in externs:
+            if expr.kind == "Var":
+                order.append((replace(expr, kind="Extern"), None))
+                continue
+            if expr.kind in ("Fun", "Iter"):
+                raise Diagnostic(
+                    "R0104",
+                    f"binder {name} collides with an extern",
+                    site,
+                    "Rename the binder and its uses.",
+                    related=(externs[name].span,),
+                )
         if expr.kind == "Iter" and action == "enter":
             # The step binder is not in scope in the count or the base.
             count, base, _ = expr.children
@@ -566,10 +619,32 @@ def check(program: Program | str) -> TypedProgram:
     built: list[tuple[Node, dict[int, Span]]] = []
     names: dict[int, str] = {}
     step_types: dict[int, Type] = {}
-    for index, (expr, binding) in enumerate(_resolve(p.root)):
+    externs: dict[str, ExternDecl] = {}
+    holes: list[HoleSpec] = []
+    for decl in p.externs:
+        if decl.name in externs:
+            raise Diagnostic(
+                "R0103",
+                f"duplicate extern {decl.name}",
+                decl.span,
+                "Declare the external module only once.",
+                related=(externs[decl.name].span,),
+            )
+        if decl.ty.arg is None or decl.ty.result is None:
+            raise Diagnostic(
+                "R0203",
+                f"expected a function for extern {decl.name}, found {decl.ty}",
+                decl.span,
+                "Declare the input and output types as an arrow.",
+            )
+        externs[decl.name] = decl
+        holes.append(HoleSpec(decl.name, decl.ty.arg, decl.ty.result))
+    for index, (expr, binding) in enumerate(_resolve(p.root, externs)):
         uses: dict[int, Span] = {}
         children: tuple[Node, ...] = ()
-        if expr.kind in ("True", "False"):
+        if expr.kind == "Extern":
+            ty = externs[expr.name or ""].ty
+        elif expr.kind in ("True", "False"):
             ty = BOOL
         elif expr.kind in ("Zero", "Numeral"):
             ty = NAT
@@ -735,7 +810,14 @@ def check(program: Program | str) -> TypedProgram:
     if root.ty != p.ty:
         raise _mismatch(p.ty, root.ty, root.span, p.type_span)
     result = TypedProgram(
-        p.name, root.ty, root, p.source, p.filename, tuple(types), tuple(contexts)
+        p.name,
+        root.ty,
+        root,
+        p.source,
+        p.filename,
+        tuple(types),
+        tuple(contexts),
+        externs=tuple(holes),
     )
     verify_tir(result)
     return result
@@ -773,6 +855,12 @@ def verify_tir_fragment(
     binders = set(bindings)
     scope = dict(bindings)
     names = {name for name, _ in bindings.values()}
+    externs: dict[str, Type] = {}
+    for spec in p.externs:
+        if not valid_hole(spec) or spec.name in names:
+            raise IrViolation(root, "invalid or duplicate extern")
+        names.add(spec.name)
+        externs[spec.name] = Type("Fun", spec.in_type, spec.out_type)
     work = [(root, "enter")]
     while work:
         n, action = work.pop()
@@ -810,6 +898,7 @@ def verify_tir_fragment(
             "True": 0,
             "False": 0,
             "Var": 0,
+            "Extern": 0,
             "Fun": 1,
             "App": 2,
             "If": 3,
@@ -838,6 +927,10 @@ def verify_tir_fragment(
                 or int(n.name) >= 2**32
             ):
                 raise IrViolation(n, "invalid numeral")
+        elif n.kind == "Extern":
+            if b is not None or not n.name or externs.get(n.name) != n.ty or n.ctx:
+                raise IrViolation(n, "extern does not match its declaration")
+            continue
         elif b is not None or n.name is not None:
             raise IrViolation(n, "unexpected binder metadata")
         if n.kind == "Var":

@@ -199,6 +199,53 @@ def _capture(root: VClosure, anchor: Tensor) -> dict[int, _Binding]:
     return env
 
 
+def _uses_external(root: VClosure) -> bool:
+    todo = [root]
+    seen: set[int] = set()
+    while todo:
+        value = todo.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if value.holes:
+            nodes = [value.fn]
+            while nodes:
+                node = nodes.pop()
+                if id(node) in seen:
+                    continue
+                if node.kind == "Extern":
+                    return True
+                seen.add(id(node))
+                nodes.extend(node.children)
+        todo.extend(v for _, v in value.captured if isinstance(v, VClosure))
+    return False
+
+
+def _external_columns(fn: VClosure, anchor: Tensor) -> Tensor:
+    # A callback consumes values, not tensors. Evaluate it on each input
+    # basis; this matrix need not describe its behavior on soft inputs.
+    ty = fn.fn.ty
+    assert ty.arg is not None and ty.result is not None
+    if not dim(ty):
+        return anchor.new_empty(shape(ty))
+    width = dim(ty.arg)
+    columns: list[Tensor] = []
+    for i in range(width):
+        arg: Value
+        if ty.arg == BOOL:
+            arg = VTrue() if i == 0 else VFalse()
+        elif ty.arg.kind == "Vec":
+            arg = VVec(tuple(float(i == k) for k in range(width)))
+        else:
+            raise RumEvalError(
+                f"no source value for the basis of {ty.arg} at an external call",
+                "Apply the closure to a concrete function before encoding the result.",
+            )
+        output = encode(fn(arg), ty.result, device=anchor.device, dtype=anchor.dtype)
+        columns.append(output.flatten())
+    return torch.stack(columns, dim=1)
+
+
 def encode(
     v: Value | FiniteMap, ty: Type, *, device: Device, dtype: torch.dtype
 ) -> Tensor:
@@ -216,6 +263,8 @@ def encode(
     if isinstance(v, FiniteMap) and v.ty == ty and tuple(v.matrix.shape) == shape(ty):
         return v.matrix.to(device=device, dtype=dtype).clone()
     if isinstance(v, VClosure) and v.fn.ty == ty:
+        if _uses_external(v):
+            return _external_columns(v, anchor)
         return _interpret(v.fn, _capture(v, anchor), anchor)
     raise RumEvalError(f"cannot encode {type(v).__name__} as {ty}")
 
