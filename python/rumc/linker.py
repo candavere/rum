@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 import torch
 from torch import Tensor, nn
 
+from ._certificate import Certificate
 from ._materialize import Binding, Device
 from ._store import BufferStore
 from .errors import RumError, RumLinkError, RumModeError
@@ -204,6 +205,10 @@ class LinkedModule(nn.Module):
     @property
     def mode(self) -> Mode:
         return self.compiled.mode
+
+    def certify(self) -> Certificate:
+        """Certify the compiled program, not the linked modules."""
+        return self.compiled.certify()
 
     def set_mode(self, mode: Mode, *, generator: torch.Generator | None = None) -> None:
         """Switch only the compiled weights. Not thread-safe: only one set_mode

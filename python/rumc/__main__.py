@@ -21,11 +21,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         ("check", "type-check the source and verify the typed representation"),
         ("format", "print the source in canonical syntax"),
         ("lir", "inspect the layout of the compiled module"),
+        ("certify", "report the compiled hash and evidence"),
         ("run", "run the compiled module on positional JSON inputs"),
     ):
         sub = modes.add_parser(command, help=help_text)
         sub.add_argument("source", type=Path)
-        if command in {"run", "lir"}:
+        if command in {"run", "lir", "certify"}:
             sub.add_argument("--device", default="cpu", help="cpu or cuda[:index]")
             sub.add_argument(
                 "--dtype", choices=("float32", "float64"), default="float32"
@@ -97,6 +98,9 @@ def main(argv: list[str] | None = None) -> int:
         model = compile(typed, device=opts.device, dtype=dtype)
         if opts.command == "lir":
             print(model.lir())
+            return 0
+        if opts.command == "certify":
+            print(json.dumps(model.certify(), allow_nan=False))
             return 0
         values = [
             _input(

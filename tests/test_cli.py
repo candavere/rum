@@ -87,3 +87,15 @@ def test_public_api() -> None:
     assert all(getattr(rumc, key) is not None for key in rumc.__all__)
     assert callable(rumc.encode) and callable(rumc.decode)
     assert callable(rumc.compile) and callable(rumc.evaluate)
+
+
+def test_cli_certificate() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "rumc", "certify", str(EXAMPLES / "identity.rum")],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    certificate = json.loads(result.stdout)
+    assert certificate["status"] == "valid"
+    assert certificate["proof"] == "paper_and_tests"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from ._certificate import Certificate
 from .encode import decode, encode
 from .errors import (
     CertificateError,
@@ -45,6 +46,7 @@ __all__ = [
     "BOOL",
     "NAT",
     "BufferStore",
+    "Certificate",
     "CertificateError",
     "CompiledModule",
     "Diagnostic",

@@ -1,0 +1,10 @@
+--- a/python/rumc/module.py
++++ b/python/rumc/module.py
+@@ -424,7 +424,6 @@
+                 not isinstance(incoming, Tensor)
+                 or incoming.dtype != ref.dtype
+                 or incoming.layout != ref.layout
+-                or not torch.equal(ref, incoming.to(ref.device))
+                 or not torch.equal(ref, getattr(self, name))
+             ):
+                 raise CertificateError(

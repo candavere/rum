@@ -1,10 +1,10 @@
 --- a/python/rumc/module.py
 +++ b/python/rumc/module.py
-@@ -343,6 +343,7 @@
+@@ -420,6 +420,7 @@
          )
          for name, ref in fresh.constants.items():
              incoming = state_dict[prefix + name]
 +            getattr(self, name).copy_(incoming)
              if (
                  not isinstance(incoming, Tensor)
-                 or not torch.equal(ref, incoming.to(ref.device))
+                 or incoming.dtype != ref.dtype

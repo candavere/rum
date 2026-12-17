@@ -295,3 +295,9 @@ def test_linker_state_cuda():
     from test_linker_state import run_linker_state
 
     run_linker_state("cuda")
+
+
+def test_cuda_certificate_round_trip():
+    from test_certificates import check_frozen_round_trip_and_rejection
+
+    check_frozen_round_trip_and_rejection("cuda")

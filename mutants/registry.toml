@@ -292,3 +292,21 @@ killed_by = "tests/test_linker_state.py::test_private_switch_release_failure_pre
 target = "python/rumc/module.py"
 patch = "shared-release-mode-first.patch"
 description = "Publish private state and advance RNG before releasing shared ownership"
+
+[[mutant]]
+id = "certificate-skip-frozen-compare"
+target = "python/rumc/module.py"
+patch = "certificate-skip-frozen-compare.patch"
+killed_by = "tests/test_certificates.py::test_frozen_round_trip_and_rejection"
+
+[[mutant]]
+id = "certificate-ignore-buffer"
+target = "python/rumc/lir.py"
+patch = "certificate-ignore-buffer.patch"
+killed_by = "tests/test_certificates.py::test_hash_covers_buffer_entries"
+
+[[mutant]]
+id = "certificate-extern-scope"
+target = "python/rumc/module.py"
+patch = "certificate-extern-scope.patch"
+killed_by = "tests/test_certificates.py::test_proof_and_export"

@@ -1,0 +1,11 @@
+--- a/python/rumc/lir.py
++++ b/python/rumc/lir.py
+@@ -187,7 +187,7 @@
+     fields = (
+         [sig(s) for s in lay.inputs],
+         sig(lay.output),
+-        [(b.name, b.shape, b.entries) for b in lay.buffers],
++        [(b.name, b.shape, () if i == 0 else b.entries) for i, b in enumerate(lay.buffers)],
+         [flat(op) for op in lay.plan],
+         [(h.name, str(h.in_type), str(h.out_type)) for h in lay.holes],
+     )

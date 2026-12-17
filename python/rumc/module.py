@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from math import prod, sqrt
-from typing import Any, Literal
+from math import isnan, prod, sqrt
+from typing import Any, Literal, cast
 
 import torch
 from torch import Tensor, nn
 
+import rumc
+
+from ._certificate import Certificate, certificate_hash
 from ._materialize import Binding, Device, execute, materialize, validate_pair
 from ._store import DEFAULT_STORE, BufferKey, BufferStore
 from .errors import (
@@ -20,8 +23,8 @@ from .errors import (
     RumModeError,
     RumShapeError,
 )
-from .frontend import Program, TypedProgram, check
-from .lir import Layout, Slot, make_layout, show
+from .frontend import Program, TypedProgram, check, pretty
+from .lir import Layout, Slot, canonical, make_layout, show
 
 Mode = Literal["frozen", "trainable", "type_only"]
 
@@ -70,6 +73,11 @@ class CompiledModule(nn.Module):
                 'Use pinning="none" and elaborate=False.',
             )
         typed = program if isinstance(program, TypedProgram) else check(program)
+        self._source = pretty(typed)
+        self._loaded_ir_version: int | None = None
+        self._options = {"slack": slack, "pinning": pinning, "elaborate": elaborate}
+        self._max_plan_ops = max_plan_ops
+        self._slack = slack
         self._layout = make_layout(
             typed,
             max_dense_elems=max_dense_elems,
@@ -294,14 +302,79 @@ class CompiledModule(nn.Module):
             ).clone()
         destination[prefix + "_extra_state"] = self.get_extra_state()
 
+    def certify(self) -> Certificate:
+        """Compare compiled tensors with fresh constants; holes are not checked."""
+        externs = [hole.name for hole in self._layout.holes]
+        result: Certificate = {
+            "status": "type_only" if self.mode == "type_only" else "valid",
+            "hash": certificate_hash(canonical(self._layout)),
+            "ir_version": self._layout.version,
+            "rumc_version": rumc.__version__,
+            "max_abs_deviation": None,
+            "externs": externs,
+            "scope": "beyond_paper_theorems" if externs else "paper_theorem",
+            "proof": "tests_only" if externs else "paper_and_tests",
+        }
+        if self._loaded_ir_version is not None:
+            result["loaded_ir_version"] = self._loaded_ir_version
+        if self.mode != "type_only":
+            fresh = materialize(
+                self._layout, device=self.target.device, dtype=self.target.dtype,
+                store=BufferStore(),
+            )
+            deviation = 0.0
+            for name, ref in fresh.constants.items():
+                current: Tensor = getattr(self, name)
+                if not torch.equal(ref, current):
+                    result["status"] = "modified"
+                    delta = (ref.double() - current.detach().double()).abs()
+                    value = float(delta.max().item()) if delta.numel() else 0.0
+                    deviation = max(deviation, float("inf") if isnan(value) else value)
+            result["max_abs_deviation"] = deviation
+        return result
+
     def get_extra_state(self) -> dict[str, object]:
-        return {"mode": self._mode, "hash": self._layout.hash}
+        return {
+            "source": self._source, "mode": self.mode, "hash": self._layout.hash,
+            "ir_version": self._layout.version, "rumc_version": rumc.__version__,
+            **self._options,
+        }
+
+    def _validate_extra(self, state: object) -> int:
+        if not isinstance(state, dict):
+            raise CertificateError("invalid compiled metadata")
+        saved = cast(dict[Any, Any], state)
+        if saved == {"mode": self.mode, "hash": self._layout.hash}:
+            return self._layout.version
+        version = saved.get("ir_version")
+        source = saved.get("source")
+        if (
+            set(saved) != set(self.get_extra_state())
+            or type(version) is not int or version < 1
+            or not isinstance(source, str)
+            or not isinstance(saved.get("rumc_version"), str)
+            or not isinstance(saved.get("hash"), str)
+            or saved.get("mode") != self.mode
+            or any(type(saved.get(k)) is not type(v) or saved[k] != v
+                   for k, v in self._options.items())
+        ):
+            raise CertificateError("invalid compiled metadata or incompatible mode/options")
+        try:
+            layout = make_layout(
+                check(source), max_dense_elems=self._budget,
+                max_nat_support=self._nat_limit, max_plan_ops=self._max_plan_ops,
+                slack=self._slack,
+            )
+        except (RumError, ValueError) as exc:
+            raise CertificateError("cannot compile the saved source") from exc
+        if layout.hash != self._layout.hash or (
+            version == self._layout.version and saved["hash"] != layout.hash
+        ):
+            raise CertificateError("saved source or hash differs from the compiled layout")
+        return version
 
     def set_extra_state(self, state: dict[str, object]) -> None:
-        if state != self.get_extra_state():
-            raise CertificateError(
-                "compiled layout or weight mode differs from saved state"
-            )
+        self._loaded_ir_version = self._validate_extra(state)
 
     def _load_from_state_dict(
         self,
@@ -321,7 +394,7 @@ class CompiledModule(nn.Module):
             raise CertificateError(
                 f"compiled state keys differ: {sorted(expected ^ actual)}"
             )
-        self.set_extra_state(state_dict[prefix + "_extra_state"])
+        version = self._validate_extra(state_dict[prefix + "_extra_state"])
         if self._mode != "frozen":
             replacements: list[tuple[Tensor, Tensor]] = []
             for name in self._names:
@@ -337,6 +410,7 @@ class CompiledModule(nn.Module):
             with torch.no_grad():
                 for param, value in replacements:
                     param.copy_(value)
+            self._loaded_ir_version = version
             return
         fresh = materialize(
             self._layout,
@@ -348,12 +422,16 @@ class CompiledModule(nn.Module):
             incoming = state_dict[prefix + name]
             if (
                 not isinstance(incoming, Tensor)
+                or incoming.dtype != ref.dtype
+                or incoming.layout != ref.layout
                 or not torch.equal(ref, incoming.to(ref.device))
                 or not torch.equal(ref, getattr(self, name))
             ):
                 raise CertificateError(
                     f"frozen buffer {prefix + name} differs from its layout"
                 )
+
+        self._loaded_ir_version = version
 
     def to_dense(self) -> Tensor:
         """Return the tensor in output-first, reversed curried argument order."""
