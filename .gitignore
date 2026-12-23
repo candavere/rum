@@ -10,3 +10,4 @@ build/
 *.whl
 .coverage
 results/
+lean/.lake/
