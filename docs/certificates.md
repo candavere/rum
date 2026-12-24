@@ -7,11 +7,14 @@ compilation. It reports `valid` for unchanged weights, `modified` for
 changed weights, and `type_only` for random control weights. It does not
 check the weights of linked modules supplied for externs.
 
-The hash identifies the canonical, versioned intermediate representation.
-It does not identify the trained weights, the device, or the Rum package
-version. Programs without externs report `paper_and_tests`. Programs that
-declare externs go beyond the papers' theorems and report `tests_only`.
-Neither result is a Lean proof.
+The hash identifies the canonical, versioned intermediate representation
+computed by the Rust core (`rumc._core`). It does not identify the trained
+weights, the device, or the Rum package version. Default `module.certify()`
+reports `paper_and_tests` for programs without externs and `tests_only` for
+programs that declare externs. For covered strict hole-free `Bool`, `Nat`,
+and `Bool -> Bool` plans, `rumc._replay` (`build_lean_certificate` and
+`verify_lean_certificate`) checks the encoded plan against `rumlean --replay`
+and produces certificates with `proof: "lean"`. See [proof status](proof.md).
 
 Save with `torch.save(module.state_dict(), path)`. Compile the same
 program in the same weight mode before loading. A frozen load compares every

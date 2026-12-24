@@ -1,0 +1,51 @@
+name: python
+
+'on':
+  push:
+    paths:
+      - '.github/workflows/python.yml'
+      - 'crates/**'
+      - 'python/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'schema/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+  pull_request:
+    paths:
+      - '.github/workflows/python.yml'
+      - 'crates/**'
+      - 'python/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'schema/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 8
+      RUM_REQUIRE_CUDA: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Sync environment and build extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --group dev --group test
+          uv run --no-sync maturin develop --skip-install -j 8 -m crates/rumc-py/Cargo.toml
+      - name: Run lint, type check, and CPU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync python -m ruff check --no-cache python tests tools
+          uv run --no-sync python -m pyright --pythonpath "$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
+          uv run --no-sync python -m pytest -q --strict-markers -p no:cacheprovider --ignore=tests/test_cuda.py

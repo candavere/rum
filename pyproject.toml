@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools==78.1.0", "wheel==0.48.0"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "rumc"
@@ -9,23 +9,30 @@ description = "Compile typed Rum programs to differentiable PyTorch modules"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "Deep Mehta" }]
 requires-python = ">=3.11"
 dependencies = ["torch==2.10.*", "blake3==1.0.12"]
 
 [project.scripts]
 rumc = "rumc.__main__:main"
 
-[tool.setuptools.packages.find]
-where = ["python"]
-include = ["rumc"]
-namespaces = false
-
-[tool.setuptools.package-data]
-rumc = ["py.typed"]
+[tool.maturin]
+manifest-path = "crates/rumc-py/Cargo.toml"
+python-source = "python"
+module-name = "rumc._core"
+features = ["extension-module", "pyo3/abi3-py311"]
+include = ["python/rumc/py.typed"]
 
 [dependency-groups]
-dev = ["ruff", "pyright", "setuptools==78.1.0", "wheel==0.48.0"]
-test = ["cajal @ git+https://github.com/joeyginorio/compiling-to-recurrent-neurons@8f1fad9f11646fb86ed48349d1ee631eb43ceb15; python_version >= '3.12'", "pytest", "hypothesis", "numpy==2.4.6; python_version >= '3.12'", "numpy>=1.26; python_version < '3.12'"]
+dev = ["ruff", "pyright", "maturin>=1.7,<2.0"]
+test = [
+    "cajal @ git+https://github.com/joeyginorio/compiling-to-recurrent-neurons@8f1fad9f11646fb86ed48349d1ee631eb43ceb15 ; python_version >= '3.12'",
+    "pytest",
+    "hypothesis",
+    "numpy==2.4.6; python_version >= '3.12'",
+    "numpy>=1.26; python_version < '3.12'",
+    "z3-solver==5.5.0.0",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -39,6 +46,7 @@ include = ["python/rumc"]
 
 [tool.ruff]
 target-version = "py311"
+extend-exclude = ["python/rumc/_core.pyi"]
 
 [tool.ruff.lint]
 extend-select = ["TID251"]

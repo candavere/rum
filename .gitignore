@@ -11,3 +11,9 @@ build/
 .coverage
 results/
 lean/.lake/
+target/
+python/rumc/_core*.so
+python/rumc/_core*.pyd
+crates/rumc-core/fuzz/target/
+crates/rumc-core/fuzz/corpus/
+crates/rumc-core/fuzz/artifacts/

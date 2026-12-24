@@ -1,0 +1,43 @@
+name: lean
+
+'on':
+  push:
+    paths:
+      - '.github/workflows/lean.yml'
+      - 'lean/**'
+      - 'crates/**'
+      - 'tools/check_statements.py'
+      - 'tools/check_lean_diff.py'
+      - 'tools/run_lean_mutants.sh'
+  pull_request:
+    paths:
+      - '.github/workflows/lean.yml'
+      - 'lean/**'
+      - 'crates/**'
+      - 'tools/check_statements.py'
+      - 'tools/check_lean_diff.py'
+      - 'tools/run_lean_mutants.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build Lean proofs and run checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          (cd lean && lake build)
+          python3 tools/check_statements.py
+          uv sync --group dev --group test
+          uv run --no-sync maturin develop --skip-install -j 8 -m crates/rumc-py/Cargo.toml
+          uv run --no-sync python tools/check_lean_diff.py
+          bash tools/run_lean_mutants.sh

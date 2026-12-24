@@ -1,0 +1,55 @@
+name: rust
+
+'on':
+  push:
+    paths:
+      - '.github/workflows/rust.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'deny.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'python/rumc/_core.pyi'
+      - 'schema/rum-ir.schema.json'
+      - 'tools/check_stub_drift.py'
+  pull_request:
+    paths:
+      - '.github/workflows/rust.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'deny.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'python/rumc/_core.pyi'
+      - 'schema/rum-ir.schema.json'
+      - 'tools/check_stub_drift.py'
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check formatting, lints, tests, and licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo install --locked cargo-deny
+          cargo deny check
+      - name: Check stub and schema drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/check_stub_drift.py
+          cargo run -p rumc --bin emit_schema > /tmp/rum-ir.schema.json
+          diff -u schema/rum-ir.schema.json /tmp/rum-ir.schema.json

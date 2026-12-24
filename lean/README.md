@@ -36,7 +36,8 @@ lake build
   `Rum/Multilinear.lean`, `Rum/Denotation.lean`, `Rum/Plan.lean`: first-order
   Boolean results and standalone Bool-plan format.
 - `Rum/Oracle.lean`, `Rum/Exec.lean`, `Main.lean`: `rumlean` CLI oracle and
-  batch corpus runner.
+  batch corpus runner (compared against the Rust-backed `rumc` front end and
+  Python reference evaluator via `tools/check_lean_diff.py`).
 - `Rum/Mutants.lean`: planted-bug variants with kill proofs.
 - `Statements.lean`, `statements.sha256`: the five pinned theorems and their
   SHA-256 manifest.

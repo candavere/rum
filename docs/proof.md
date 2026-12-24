@@ -26,7 +26,7 @@ Unsupported or out-of-scope constructs:
 - `Nat`, list and tree `Case` expressions.
 - Non-strict or shadowed binder forms.
 - Higher-order `constMap` literals beyond 2 by 2 rational matrices.
-- Automated Lean replay inside the Rust certificate checker (Python replay is wired for covered `Bool`, `Nat` and `Bool -> Bool` plans via `rumc._replay`).
+- Automated Lean replay inside the Rust core crate (Rust owns front-end compilation, layout, and hashing; Python owns certificates and replay for covered `Bool`, `Nat` and `Bool -> Bool` plans via `rumc._replay`).
 
 ## Modules and theorems
 
@@ -123,8 +123,8 @@ certificate replay.
 The Lean kernel checks the Lean model using `propext`, `Classical.choice` and
 `Quot.sound`. The canonical byte decoder `decodeCorePlan` is total and
 `decodeCorePlan_encode` is proved inside the kernel. `Lean.ofReduceBool` is not
-in the trusted base. The shipped Python implementation is outside the kernel;
-it is tied to the Lean model only by differential tests.
+in the trusted base. The shipped Rust core and Python implementation are
+outside the kernel; they are tied to the Lean model only by differential tests.
 
 Trusted entries for Lean replay:
 
@@ -143,9 +143,75 @@ Trusted entries for Lean replay:
   production Lean definitions in isolated copies (`succ_drops_head`,
   `if_coeffs_swapped`, `iter_off_by_one`, `app_transposed`), catches a weakened
   pinned statement via `statements.sha256`, and builds `Rum.Mutants`.
-- Lean versus Python three-way agreement (`rumlean --batch` against `rumc`)
+- Lean versus Rust-backed `rumc` differential agreement (`rumlean --batch` against `rumc`)
   over 112,235 cases (6 golden programs, 112,221 exhaustive size-7 programs
   over two top-level binders with fresh inner binders in scope, 4 audit
   rejections and 4 `Nat` controls past 10) gives 46 accepted (including 18
   `iter` programs), 112,189 rejected and 0 mismatches on typing, inferred type,
   evaluation and encoded compiled vectors.
+
+## Bounded SMT and model-checking scope
+
+- **Z3 typing rules (`tests/smt/rules.py`, `tests/smt/test_agreement.py`):**
+  Encodes the strict linear typing rules independently of the Rust checker using
+  algebraic types and 8-bit linear context bitvectors. Exhaustive agreement
+  against Rust checks all 112,221 resolved terms up to size 7 over two binders
+  and types `Bool`, `Nat`, and `Bool -> Bool` (36 accepted, 112,185 rejected,
+  0 mismatches). All four audit-rejected programs (`iter_capture`, `shadow_app`,
+  `shadow_binder`, `overlap`) are rejected identically by Rust, Z3, and Lean.
+  The five metatheory checks (no contraction, no weakening, disjoint splitting at
+  `App`/`If`/`Iter`, identical `If` branch linear context, and `Iter` body
+  linear context strictly `{y}` with `Gamma` and `Theta` passed through) are
+  bounded to the encoded rule shapes and `bv_width=8`, not unrestricted proofs.
+  `tools/run_smt_mutants.py` kills 6/6 planted defects against production code.
+- **Kani harnesses (`crates/rumc-core/src/kani.rs`, Kani 0.69.0 / CBMC 6.11.0):**
+  14 harnesses verify bounded properties of `Type::dim`, `dim_expr`, `eval_dim`,
+  `checked_prod_u64`/`numel`, `identity_plan_args`/`args_topo_ordered`,
+  empty-input `parse`, 16-byte ASCII lexer helpers, canonical wire-header
+  round-tripping, and the shared zero-heap wire codec primitives used by
+  `encode_layout` and `decode_layout` (0 failures, 0 unwinding assertion
+  failures). `tools/run_kani_mutants.py` kills 5/5 planted defects
+  (`dim_fun_uses_sum`, `unchecked_mul`, `numel_off_by_one`, `parse_panics_empty`,
+  `plan_breaks_topo`). Sorted `Vec`-backed `SmallMap`/`SmallSet` containers
+  (`crates/rumc-core/src/smallmap.rs`) replace `HashMap`, `HashSet`, `BTreeMap`,
+  and `BTreeSet` across the core checking, lowering, and verification paths,
+  eliminating the upstream Kani 0.69.0 `RandomState::new::KEYS` compiler panic;
+  `RumError` uses static strings without `core::fmt` under `cfg(kani)`;
+  pure-byte `parse_u32_ascii`, `parse_u64_ascii`, and `is_all_ascii` replace
+  stdlib decimal parsing and ASCII checks; `MAX_PARSE_DEPTH` is capped at `20`
+  under `#[cfg(kani)]` versus `16,384` in normal runtime builds; `encode_layout`
+  pre-allocates the exact length computed by `encoded_layout_len`; and
+  `make_layout_core` separates layout construction from `blake3` sealing
+  (`#[cfg(not(kani))]`).
+  Three end-to-end harnesses still hit CBMC 6.11.0 limits after those changes
+  (with `MemAvailable` staying at `13.3` to `15.4 GB` free):
+  1. `parse` is proved panic-free on empty input (`verify_parse_empty_never_panics`)
+     and token classifiers / zero-stripping are proved panic-free on ASCII byte
+     strings up to 16 bytes (`verify_lex_helpers_never_panics`). Calling `parse`
+     directly on symbolic ASCII inputs timed out at `126s` in CBMC symbolic
+     execution / loop unwinding even at `len <= 1` (`unwind(3)`), reaching
+     `core::unicode::unicode_data::ShortOffsetRunHeader::binary_search_by`
+     because CBMC still explores the non-ASCII branch of `Lexer::next_token`
+     when `len` is symbolic. Full `parse` over arbitrary byte inputs is covered
+     by `crates/rumc-core/fuzz/`.
+  2. Canonical `Layout` version header, length prefix, sparse entry `(idx, val)`
+     (`verify_layout_wire_roundtrip`), and every shared fixed-buffer wire codec
+     primitive covering `u32`, `u64`, `i64`, `Option<u64>`, leaf `Type` tag plus
+     `Vec` dimension, and length-prefixed byte sequences
+     (`verify_full_layout_wire_roundtrip`) are proved over all bit patterns.
+     Calling `decode_layout(&encode_layout(&layout))` directly timed out at
+     `126s` in CBMC symbolic execution / loop unwinding even on a minimal
+     `Layout` (empty `inputs`, `buffers`, `plan`, `holes`, `unwind(4)`),
+     reaching `core::str::validations::run_utf8_validation`,
+     `hash::encoded_type_len`, `hash::encoded_plan_len`, and
+     `hash::Reader::read_type`. Full heap-allocated `encode_layout` and
+     `decode_layout` (including nested `Region` plans, truncation, and
+     trailing-byte checks) and JSON Schema validation are covered by Rust
+     (`crates/rumc-core/tests/core_tests.rs`) and Python tests.
+  3. Topological edge ordering (`identity_plan_args`, `args_topo_ordered`) and
+     `numel == dim` are verified over bounded `Bool` and `Vec[1..=8]` shapes
+     (`verify_bounded_layout_and_topo`). Calling `make_layout_core` directly
+     timed out at `125s` before `Starting Bounded Model Checking` even on a
+     depth-0 `TypedProgram` (`def f : Bool = true`, `unwind(6)`). End-to-end
+     layout construction, `numel == dim`, and topological ordering are covered
+     by Rust and Python tests.

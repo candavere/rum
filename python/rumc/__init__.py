@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from . import _core
 from ._certificate import Certificate
 from .encode import decode, encode
 from .errors import (
@@ -35,6 +36,18 @@ from .frontend import (
 from .normalize import multilinear_slots, normalize
 
 __version__ = "0.1.0.dev0"
+_EXPECTED_IR_VERSION = 1
+
+if _core.__version__ != __version__:
+    raise ImportError(
+        f"rumc version mismatch: Python package is {__version__!r}, "
+        f"rumc._core is {_core.__version__!r}"
+    )
+if _core.RUM_IR_VERSION != _EXPECTED_IR_VERSION:
+    raise ImportError(
+        f"rumc IR version mismatch: Python package expects {_EXPECTED_IR_VERSION}, "
+        f"rumc._core has {_core.RUM_IR_VERSION}"
+    )
 
 if TYPE_CHECKING:
     from ._store import BufferStore

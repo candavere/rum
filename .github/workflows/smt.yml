@@ -1,0 +1,41 @@
+name: smt
+
+'on':
+  push:
+    paths:
+      - '.github/workflows/smt.yml'
+      - 'crates/**'
+      - 'tests/smt/**'
+      - 'tools/run_smt_mutants.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+  pull_request:
+    paths:
+      - '.github/workflows/smt.yml'
+      - 'crates/**'
+      - 'tests/smt/**'
+      - 'tools/run_smt_mutants.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  smt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build extension and run SMT checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --group dev --group test
+          uv run --no-sync maturin develop --skip-install -j 8 -m crates/rumc-py/Cargo.toml
+          uv run --no-sync python -m pytest -v -s --strict-markers -p no:cacheprovider tests/smt/test_agreement.py
+          uv run --no-sync python tools/run_smt_mutants.py

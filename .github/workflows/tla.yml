@@ -1,12 +1,12 @@
-name: Linker model
+name: tla
 
 'on':
   push:
     paths:
-      - '.github/workflows/linker-model.yml'
+      - '.github/workflows/tla.yml'
       - 'python/rumc/**'
       - 'tla/**'
-      - 'tools/**'
+      - 'tools/run_tlc.py'
       - 'tests/**'
       - 'mutants/**'
       - 'pyproject.toml'
@@ -14,10 +14,10 @@ name: Linker model
       - 'justfile'
   pull_request:
     paths:
-      - '.github/workflows/linker-model.yml'
+      - '.github/workflows/tla.yml'
       - 'python/rumc/**'
       - 'tla/**'
-      - 'tools/**'
+      - 'tools/run_tlc.py'
       - 'tests/**'
       - 'mutants/**'
       - 'pyproject.toml'
@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 jobs:
-  linker-model:
+  tla:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -39,7 +39,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/linker-model"
+          dir="$RUNNER_TEMP/tla"
           mkdir -m 700 "$dir"
           jar="$dir/tla2tools.jar"
           curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
@@ -51,7 +51,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/linker-model"
+          dir="$RUNNER_TEMP/tla"
           java="${JAVA_HOME_21_X64:?Java 21 is required}/bin/java"
           sudo -n unshare --net --setgid="$(id -g)" --setuid="$(id -u)" -- \
             /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" \

@@ -1,0 +1,513 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RumIrDocument",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/Layout"
+    },
+    {
+      "$ref": "#/$defs/TypedProgram"
+    }
+  ],
+  "$defs": {
+    "Buffer": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              },
+              {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            ]
+          }
+        },
+        "name": {
+          "type": "string"
+        },
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "shape",
+        "entries"
+      ]
+    },
+    "CtxArena": {
+      "type": "object",
+      "properties": {
+        "ctxs": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          }
+        }
+      },
+      "required": [
+        "ctxs"
+      ]
+    },
+    "CtxId": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "HoleSpec": {
+      "type": "object",
+      "properties": {
+        "in_type": {
+          "$ref": "#/$defs/Type"
+        },
+        "name": {
+          "type": "string"
+        },
+        "out_type": {
+          "$ref": "#/$defs/Type"
+        }
+      },
+      "required": [
+        "name",
+        "in_type",
+        "out_type"
+      ]
+    },
+    "Layout": {
+      "type": "object",
+      "properties": {
+        "buffers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Buffer"
+          }
+        },
+        "hash": {
+          "type": "string"
+        },
+        "holes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HoleSpec"
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Slot"
+          }
+        },
+        "nat_output_support": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output": {
+          "$ref": "#/$defs/Slot"
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Op"
+          }
+        },
+        "version": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "version",
+        "inputs",
+        "output",
+        "buffers",
+        "plan",
+        "holes",
+        "hash"
+      ]
+    },
+    "NodeId": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "Op": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "branches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Region"
+          }
+        },
+        "buf": {
+          "type": "string"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "cycle": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "index": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          }
+        },
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "slot": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "spec": {
+          "type": "string"
+        },
+        "spine": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "ty": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Type"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "tag",
+        "args",
+        "shape",
+        "slot",
+        "index",
+        "buf",
+        "spec",
+        "branches",
+        "columns",
+        "rows",
+        "spine",
+        "cycle"
+      ]
+    },
+    "Region": {
+      "type": "object",
+      "properties": {
+        "params": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Slot"
+          }
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Op"
+          }
+        },
+        "result": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "params",
+        "plan",
+        "result"
+      ]
+    },
+    "Slot": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "ty": {
+          "$ref": "#/$defs/Type"
+        }
+      },
+      "required": [
+        "name",
+        "ty",
+        "shape"
+      ]
+    },
+    "Span": {
+      "type": "object",
+      "properties": {
+        "end": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "filename": {
+          "type": "string"
+        },
+        "start": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "filename",
+        "start",
+        "end"
+      ]
+    },
+    "TirKind": {
+      "type": "string",
+      "enum": [
+        "True",
+        "False",
+        "Var",
+        "Extern",
+        "Fun",
+        "App",
+        "If",
+        "Numeral",
+        "Zero",
+        "Succ",
+        "Iter"
+      ]
+    },
+    "TirNode": {
+      "type": "object",
+      "properties": {
+        "binder": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "children": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NodeId"
+          }
+        },
+        "ctx": {
+          "$ref": "#/$defs/CtxId"
+        },
+        "id": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "kind": {
+          "$ref": "#/$defs/TirKind"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "span": {
+          "$ref": "#/$defs/Span"
+        },
+        "ty": {
+          "$ref": "#/$defs/TypeId"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "ty",
+        "ctx",
+        "span",
+        "children"
+      ]
+    },
+    "Type": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "Bool",
+            "Nat"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Vec": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Vec"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Fun": {
+              "type": "array",
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "$ref": "#/$defs/Type"
+                },
+                {
+                  "$ref": "#/$defs/Type"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "Fun"
+          ]
+        }
+      ]
+    },
+    "TypeArena": {
+      "type": "object",
+      "properties": {
+        "types": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Type"
+          }
+        }
+      },
+      "required": [
+        "types"
+      ]
+    },
+    "TypeId": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "TypedProgram": {
+      "type": "object",
+      "properties": {
+        "contexts": {
+          "$ref": "#/$defs/CtxArena"
+        },
+        "externs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HoleSpec"
+          }
+        },
+        "filename": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TirNode"
+          }
+        },
+        "root": {
+          "$ref": "#/$defs/NodeId"
+        },
+        "shared": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        },
+        "source": {
+          "type": "string"
+        },
+        "ty": {
+          "$ref": "#/$defs/TypeId"
+        },
+        "types": {
+          "$ref": "#/$defs/TypeArena"
+        }
+      },
+      "required": [
+        "name",
+        "ty",
+        "root",
+        "source",
+        "filename",
+        "types",
+        "contexts",
+        "nodes",
+        "shared",
+        "externs"
+      ]
+    }
+  }
+}

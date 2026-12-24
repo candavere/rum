@@ -1,1 +1,77 @@
-retired = []
+[[retired]]
+id = "shadow"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Resolver moved from python/rumc/frontend.py to crates/rumc-core/src/resolve.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_resolve_allows_shadow"
+
+[[retired]]
+id = "unused"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Linear checker moved from python/rumc/frontend.py to crates/rumc-core/src/check.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_check_allows_unused_param"
+
+[[retired]]
+id = "duplicate"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Linear checker moved from python/rumc/frontend.py to crates/rumc-core/src/check.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_check_allows_duplicate_if_cond"
+
+[[retired]]
+id = "overlap"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Linear checker moved from python/rumc/frontend.py to crates/rumc-core/src/check.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_check_allows_app_overlap"
+
+[[retired]]
+id = "bases"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Lowering moved from python/rumc/lir.py to crates/rumc-core/src/lower.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_lower_swaps_bool_bases"
+
+[[retired]]
+id = "recursive-equality"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Type equality moved from python/rumc/frontend.py to iterative PartialEq in crates/rumc-core/src/types.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_types_eq_breaks_fun"
+
+[[retired]]
+id = "merged-leftovers"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Linear checker moved from python/rumc/frontend.py to crates/rumc-core/src/check.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_check_if_merges_leftovers"
+
+[[retired]]
+id = "disjoint-branches"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Linear checker moved from python/rumc/frontend.py to crates/rumc-core/src/check.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_check_if_accepts_disjoint_branches"
+
+[[retired]]
+id = "iter-allows-capture"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Linear checker moved from python/rumc/frontend.py to crates/rumc-core/src/check.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_check_iter_allows_capture"
+
+[[retired]]
+id = "hole-fed-slot"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Slot reachability analysis moved from python/rumc/normalize.py to crates/rumc-core/src/normalize.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_normalize_marks_all_slots_multilinear"
+
+[[retired]]
+id = "hole-state-origin"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Slot reachability analysis moved from python/rumc/normalize.py to crates/rumc-core/src/normalize.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_normalize_iter_marks_count_instead_of_base"
+
+[[retired]]
+id = "hole-iter-fold"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Constant folding moved from python/rumc/_nat.py to crates/rumc-core/src/lir_opt.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_lir_opt_folds_hole_iter"
+
+[[retired]]
+id = "certificate-ignore-buffer"
+commit = "9114e191865295b4795f37019c29be8cc6cef351"
+reason = "Canonical layout hashing moved from python/rumc/lir.py to crates/rumc-core/src/hash.rs"
+replacement = "tools/run_rust_frontend_mutants.py:rust_hash_ignores_buffer_entries"

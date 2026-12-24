@@ -1,39 +1,4 @@
 [[mutant]]
-id = "shadow"
-killed_by = "tests/test_oracles.py::test_shadow"
-target = "python/rumc/frontend.py"
-patch = "shadow.patch"
-description = "Permit a binder to shadow an enclosing name"
-
-[[mutant]]
-id = "unused"
-killed_by = "tests/test_oracles.py::test_unused"
-target = "python/rumc/frontend.py"
-patch = "unused.patch"
-description = "Allow a parameter to be unused"
-
-[[mutant]]
-id = "duplicate"
-killed_by = "tests/test_oracles.py::test_duplicate"
-target = "python/rumc/frontend.py"
-patch = "duplicate.patch"
-description = "Ignore duplicate use by identical sibling references"
-
-[[mutant]]
-id = "overlap"
-killed_by = "tests/test_oracles.py::test_overlap"
-target = "python/rumc/frontend.py"
-patch = "overlap.patch"
-description = "Do not check overlapping application contexts"
-
-[[mutant]]
-id = "bases"
-killed_by = "tests/test_oracles.py::test_basis_agreement"
-target = "python/rumc/lir.py"
-patch = "bases.patch"
-description = "Swap true and false coordinates"
-
-[[mutant]]
 id = "batch"
 killed_by = "tests/test_oracles.py::test_batch_agreement"
 target = "python/rumc/_materialize.py"
@@ -53,28 +18,6 @@ killed_by = "tests/test_oracles.py::test_gradient_precision"
 target = "python/rumc/_materialize.py"
 patch = "precision.patch"
 description = "Downcast the output to float32"
-
-[[mutant]]
-id = "recursive-equality"
-killed_by = "tests/test_frontend.py::test_long_applications_without_recursion"
-target = "python/rumc/frontend.py"
-patch = "recursive-equality.patch"
-description = "Compare children through recursion instead of an explicit stack"
-
-
-[[mutant]]
-id = "merged-leftovers"
-killed_by = "tests/test_conditionals_frontend.py::test_merged_leftovers"
-target = "python/rumc/frontend.py"
-patch = "merged-leftovers.patch"
-description = "Charge only variables used in both branches"
-
-[[mutant]]
-id = "disjoint-branches"
-killed_by = "tests/test_conditionals_frontend.py::test_disjoint_contexts"
-target = "python/rumc/frontend.py"
-patch = "disjoint-branches.patch"
-description = "Accept disjoint branch contexts as a linear partition"
 
 [[mutant]]
 id = "if-swap"
@@ -133,32 +76,11 @@ patch = "iter-detaches-state.patch"
 description = "Detach each nonzero iteration state from its weighted term"
 
 [[mutant]]
-id = "iter-allows-capture"
-killed_by = "tests/test_nat_author_differential.py::test_iter_captured_outer_rejected_before_unused_binder"
-target = "python/rumc/frontend.py"
-patch = "iter-allows-capture.patch"
-description = "Skip the explicit check for outer linear captures in an iteration step"
-
-[[mutant]]
 id = "hole-unchecked"
 killed_by = "tests/test_link_oracles.py::test_determinism_probe_required"
 target = "python/rumc/linker.py"
 patch = "hole-unchecked.patch"
 description = "Bind an external module without checking its eval behavior"
-
-[[mutant]]
-id = "hole-fed-slot"
-killed_by = "tests/test_extern_language.py::test_multilinear_argument_reachability"
-target = "python/rumc/normalize.py"
-patch = "hole-fed-slot.patch"
-description = "Treat all arguments to external maps as multilinear inputs"
-
-[[mutant]]
-id = "hole-state-origin"
-killed_by = "tests/test_link_oracles.py::test_fixed_hole_linearity"
-target = "python/rumc/normalize.py"
-patch = "hole-state-origin.patch"
-description = "Mark the count rather than the initial state as flowing into the body"
 
 [[mutant]]
 id = "mode-partial"
@@ -201,13 +123,6 @@ killed_by = "tests/test_link_runtime.py::test_link_probe_width_is_bounded_indepe
 target = "python/rumc/linker.py"
 patch = "hole-probe-budget.patch"
 description = "Allocate the external shape probe without checking the feature budget"
-
-[[mutant]]
-id = "hole-iter-fold"
-killed_by = "tests/test_link_runtime.py::test_fold_only_opaque_free_iter_subterms"
-target = "python/rumc/_nat.py"
-patch = "hole-iter-fold.patch"
-description = "Fold an iteration whose body contains an opaque call"
 
 [[mutant]]
 id = "hole-closure-order"
@@ -300,17 +215,10 @@ patch = "certificate-skip-frozen-compare.patch"
 killed_by = "tests/test_certificates.py::test_frozen_round_trip_and_rejection"
 
 [[mutant]]
-id = "certificate-ignore-buffer"
-target = "python/rumc/lir.py"
-patch = "certificate-ignore-buffer.patch"
-killed_by = "tests/test_certificates.py::test_hash_covers_buffer_entries"
-
-[[mutant]]
 id = "certificate-extern-scope"
 target = "python/rumc/module.py"
 patch = "certificate-extern-scope.patch"
 killed_by = "tests/test_certificates.py::test_proof_and_export"
-
 
 [[mutant]]
 id = "certificate-skip-migration-compare"

@@ -1,0 +1,27 @@
+[package]
+name = "rumc-py"
+description = "Python bindings for the Rum compiler front end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "stub_gen"
+path = "src/bin/stub_gen.rs"
+doc = false
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+rumc = { path = "../rumc-core" }
+pyo3 = { version = "0.29", features = ["abi3-py311"] }
+pyo3-stub-gen = { version = "0.23.3", default-features = false, features = ["infer_signature"] }

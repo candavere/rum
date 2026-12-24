@@ -1,6 +1,13 @@
 # rum
 
 rum compiles typed linear rules into differentiable PyTorch modules.
+The compiler front end (lexer, parser, resolver, linear type checker, TIR
+verifier, normalizer, lowering, LIR verifier, layout, and hashing) lives in
+Rust (`crates/rumc-core`, exposed via PyO3 in `crates/rumc-py` as
+`rumc._core`). The Python `rumc` package owns tensor materialization,
+`nn.Module` wrappers, linking, the shared buffer store, the reference
+evaluator, encoding/decoding, certificates, and Lean replay.
+
 It supports Booleans, naturals, opaque `Vec[n]` inputs, typed functions,
 application, soft conditionals and iteration. Each bound variable must be
 used exactly once on each branch path.
@@ -80,26 +87,52 @@ can be used internally but cannot cross a boundary that requires a finite
 function matrix (`R0403`).
 
 Use [the Python API](docs/api.md) to link externs and select a weight mode.
-Automatic copy and discard, certificates, and a proof of compiler correctness
-are not available.
-Numerical agreement on tests is not a proof. The synthetic guard experiment
-does not establish safety in a real system. Soft inputs are not checked for
-calibration. MIT license.
+Default compilation reports `paper_and_tests` for hole-free programs and
+`tests_only` for programs with externs; see [certificates](docs/certificates.md).
+The Lean 4 model in [lean/README.md](lean/README.md) proves multilinearity,
+linking, base-type correctness, and plan-replay soundness for the strict,
+hole-free core fragment, with replay wired through `rumc._replay` for covered
+`Bool`, `Nat`, and `Bool -> Bool` plans; see [proof status](docs/proof.md).
+Automatic copy and discard is not available.
+The shipped Rust and Python implementation is tied to the Lean model by
+differential tests rather than kernel verification. The synthetic guard
+experiment does not establish safety in a real system. Soft inputs are not
+checked for calibration. MIT license.
 
 ## Development checks
 
-Use Python 3.12, Git and uv. Install the CPU dependencies and run the checks:
+Use Python 3.12, Rust stable (via `rust-toolchain.toml`), Git, and uv.
+
+Rust checks:
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+```
+
+Fuzzing uses the dated nightly pinned in
+`crates/rumc-core/fuzz/rust-toolchain.toml`:
+
+```sh
+cargo fuzz run --manifest-path crates/rumc-core/fuzz/Cargo.toml parse -- -max_total_time=15
+cargo fuzz run --manifest-path crates/rumc-core/fuzz/Cargo.toml check -- -max_total_time=15
+```
+
+Python, stub/schema drift, Lean differential, and CPU checks:
 
 ```sh
 uv sync --locked --extra cpu --group dev --group test
 just check-cpu
+uv run python tools/check_lean_diff.py
 ```
 
 For CUDA checks, install the CUDA dependencies with `--extra cu128` instead of
 `--extra cpu`, then run `just check` on a system with a working CUDA device.
 The CUDA tests fail if the device is unavailable.
 
-
+The Lean model builds with `elan` and `lake build` inside `lean/`.
 The CUDA check also requires Java 21 and the local TLC 1.7.4 JAR.
 Set `RUM_TLC_JAR` to its path. The CPU check also runs TLC when the JAR is
 configured. See [shared buffers](docs/shared-buffers.md).
