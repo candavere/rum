@@ -782,30 +782,31 @@ impl<'a> Reader<'a> {
 
 fn decode_plan_full(r: &mut Reader<'_>) -> Result<Vec<Op>, RumError> {
     enum Frame {
-        ReadOp,
+        ReadOps(usize),
         FinishOp(Box<Op>, usize),
-        ReadRegion,
+        ReadRegions(usize),
         FinishRegion(Vec<Slot>, i64, usize),
     }
     let root_len = r.read_u32()? as usize;
-    let mut plan: Vec<Op> = Vec::with_capacity(root_len.min(64));
-    let mut op_stack: Vec<Op> = Vec::new();
+    let mut op_stack: Vec<Op> = Vec::with_capacity(root_len.min(64));
     let mut reg_stack: Vec<Region> = Vec::new();
-    let mut tasks: Vec<Frame> = Vec::new();
-    for _ in 0..root_len {
-        tasks.push(Frame::ReadOp);
-    }
+    let mut tasks = vec![Frame::ReadOps(root_len)];
     while let Some(task) = tasks.pop() {
+        // Pending frames come from consumed headers, not untrusted counts.
+        debug_assert!(
+            tasks.len() <= r.pos,
+            "layout wire work exceeds consumed bytes"
+        );
         match task {
-            Frame::ReadOp => {
+            Frame::ReadOps(0) | Frame::ReadRegions(0) => {}
+            Frame::ReadOps(remaining) => {
+                tasks.push(Frame::ReadOps(remaining - 1));
                 let (op, nb) = r.read_op_header()?;
                 if nb == 0 {
                     op_stack.push(op);
                 } else {
                     tasks.push(Frame::FinishOp(Box::new(op), nb));
-                    for _ in 0..nb {
-                        tasks.push(Frame::ReadRegion);
-                    }
+                    tasks.push(Frame::ReadRegions(nb));
                 }
             }
             Frame::FinishOp(mut op, nb) => {
@@ -817,7 +818,8 @@ fn decode_plan_full(r: &mut Reader<'_>) -> Result<Vec<Op>, RumError> {
                 op.branches = branches;
                 op_stack.push(*op);
             }
-            Frame::ReadRegion => {
+            Frame::ReadRegions(remaining) => {
+                tasks.push(Frame::ReadRegions(remaining - 1));
                 let plen = r.read_u32()? as usize;
                 let mut params = Vec::with_capacity(plen.min(64));
                 for _ in 0..plen {
@@ -826,9 +828,7 @@ fn decode_plan_full(r: &mut Reader<'_>) -> Result<Vec<Op>, RumError> {
                 let result = r.read_i64()?;
                 let sub_len = r.read_u32()? as usize;
                 tasks.push(Frame::FinishRegion(params, result, sub_len));
-                for _ in 0..sub_len {
-                    tasks.push(Frame::ReadOp);
-                }
+                tasks.push(Frame::ReadOps(sub_len));
             }
             Frame::FinishRegion(params, result, sub_len) => {
                 let start = op_stack
@@ -847,8 +847,7 @@ fn decode_plan_full(r: &mut Reader<'_>) -> Result<Vec<Op>, RumError> {
     if op_stack.len() != root_len {
         return Err(RumError::lir_violation("plan op count mismatch"));
     }
-    plan.append(&mut op_stack);
-    Ok(plan)
+    Ok(op_stack)
 }
 
 /// Decode a `Layout` encoded by `encode_layout`, validating length and trailing bytes.

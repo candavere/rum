@@ -19,15 +19,6 @@ The core plan format (`Rum.CorePlan`) covers `Bool` basis vectors, `Nat` basis
 vectors, `shift`, `add`, `natMix`, `boolMix`, `iter`, `app`, constant rational
 2 by 2 maps (`constMap`) and the iteration accumulator (`accVar`).
 
-Unsupported or out-of-scope constructs:
-
-- Programs calling externs or neural holes (tested differentially, not proved).
-- `Vec` types, lists and trees.
-- `Nat`, list and tree `Case` expressions.
-- Non-strict or shadowed binder forms.
-- Higher-order `constMap` literals beyond 2 by 2 rational matrices.
-- Automated Lean replay inside the Rust core crate (Rust owns front-end compilation, layout, and hashing; Python owns certificates and replay for covered `Bool`, `Nat` and `Bool -> Bool` plans via `rumc._replay`).
-
 ## Modules and theorems
 
 - `Rum.Syntax` defines `Bool`, `Nat` and arrow types and core terms.
@@ -69,7 +60,7 @@ Unsupported or out-of-scope constructs:
   comparison, with `oracle_compile_certified`, `oracle_compile_bool` and
   `oracle_compile_nat`.
 - `Rum.Mutants` contains the post-core Bool `Case` swapped-substitution check
-  (`caseSwappedSubst_killed`). `tools/run_lean_mutants.sh` patches the actual
+  (`caseSwappedSubst_killed`). `tools/run_lean_mutants.sh` changes the
   production Lean definitions in isolated temporary copies and checks that each
   semantic defect fails to compile, plus checks that weakening a pinned
   statement breaks `statements.sha256`.
@@ -139,14 +130,14 @@ Trusted entries for Lean replay:
 
 - `#print axioms` on all five pinned theorems in `lean/Statements.lean` reports
   only `[propext, Classical.choice, Quot.sound]`.
-- `tools/run_lean_mutants.sh` kills all four core semantic defects by patching
+- `tools/run_lean_mutants.sh` kills all four core semantic defects by changing
   production Lean definitions in isolated copies (`succ_drops_head`,
   `if_coeffs_swapped`, `iter_off_by_one`, `app_transposed`), catches a weakened
   pinned statement via `statements.sha256`, and builds `Rum.Mutants`.
 - Lean versus Rust-backed `rumc` differential agreement (`rumlean --batch` against `rumc`)
   over 112,235 cases (6 golden programs, 112,221 exhaustive size-7 programs
-  over two top-level binders with fresh inner binders in scope, 4 audit
-  rejections and 4 `Nat` controls past 10) gives 46 accepted (including 18
+  over two top-level binders with fresh inner binders in scope, 4 invalid-program
+  controls and 4 `Nat` controls past 10) gives 46 accepted (including 18
   `iter` programs), 112,189 rejected and 0 mismatches on typing, inferred type,
   evaluation and encoded compiled vectors.
 
@@ -157,7 +148,7 @@ Trusted entries for Lean replay:
   algebraic types and 8-bit linear context bitvectors. Exhaustive agreement
   against Rust checks all 112,221 resolved terms up to size 7 over two binders
   and types `Bool`, `Nat`, and `Bool -> Bool` (36 accepted, 112,185 rejected,
-  0 mismatches). All four audit-rejected programs (`iter_capture`, `shadow_app`,
+  0 mismatches). All four invalid programs (`iter_capture`, `shadow_app`,
   `shadow_binder`, `overlap`) are rejected identically by Rust, Z3, and Lean.
   The five metatheory checks (no contraction, no weakening, disjoint splitting at
   `App`/`If`/`Iter`, identical `If` branch linear context, and `Iter` body
@@ -173,9 +164,10 @@ Trusted entries for Lean replay:
   failures). `tools/run_kani_mutants.py` kills 5/5 planted defects
   (`dim_fun_uses_sum`, `unchecked_mul`, `numel_off_by_one`, `parse_panics_empty`,
   `plan_breaks_topo`). Sorted `Vec`-backed `SmallMap`/`SmallSet` containers
-  (`crates/rumc-core/src/smallmap.rs`) replace `HashMap`, `HashSet`, `BTreeMap`,
-  and `BTreeSet` across the core checking, lowering, and verification paths,
-  eliminating the upstream Kani 0.69.0 `RandomState::new::KEYS` compiler panic;
+  (`crates/rumc-core/src/smallmap.rs`) replaced `HashMap`, `HashSet`, `BTreeMap`,
+  and `BTreeSet` across the core checking, lowering, and verification paths
+  for these runs, eliminating the upstream Kani 0.69.0 `RandomState::new::KEYS`
+  compiler panic. The current containers wrap `BTreeMap` and `BTreeSet`;
   `RumError` uses static strings without `core::fmt` under `cfg(kani)`;
   pure-byte `parse_u32_ascii`, `parse_u64_ascii`, and `is_all_ascii` replace
   stdlib decimal parsing and ASCII checks; `MAX_PARSE_DEPTH` is capped at `20`

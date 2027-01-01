@@ -21,7 +21,6 @@ iteration variable cannot reuse an external name. Inside the iteration
 body, the only linear variable available is the current state, here `y`.
 The external name `smooth` does not count as a linear variable.
 
-Programs that declare external functions go beyond the papers' theorems.
-The example is linear in the count coordinates for a fixed input vector
-and a fixed deterministic module. It need not be linear in the vector:
-the module could square its input.
+With a fixed input vector and a deterministic module, the output varies
+linearly with the count coordinates. By contrast, `smooth` can
+square each component of the input vector.

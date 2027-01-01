@@ -35,6 +35,7 @@ def commands(target: str, formal: list[str] | None = None) -> list[list[str]]:
         [
             [PYTHON, "-m", "ruff", "check", "--no-cache", "python", "tests", "tools"],
             [PYTHON, "-m", "pyright", "--pythonpath", PYTHON],
+            ["bash", "-c", "cd lean && lake --wfail build rumlean"],
             [PYTHON, "-m", "pytest", "-q", "--ignore=tests/test_cuda.py"],
         ]
     )

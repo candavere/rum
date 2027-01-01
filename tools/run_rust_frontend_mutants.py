@@ -1,4 +1,4 @@
-"""Run the 13 Rust front-end replacement mutants in isolated temp copies."""
+"""Run the Rust front-end replacement mutants in isolated temp copies."""
 
 from __future__ import annotations
 
@@ -31,13 +31,26 @@ MUTANTS: tuple[RustMutant, ...] = (
         old=(
             "                    if let Some(prev) = scope.get(name) {\n"
             "                        return Err(RumError::diagnostic_with_related(\n"
-            '                            "R0102",'
+            '                            "R0102",\n'
+            '                            crate::diag::diag_msg!("shadowed binder {name}"),\n'
+            "                            site.clone(),\n"
+            '                            "Rename the inner binder and its uses.",\n'
+            "                            vec![prev.span.clone()],\n"
+            "                        ));\n"
+            "                    }"
         ),
         new=(
-            "                    if let Some(_prev) = scope.get(name) {\n"
-            "                        if false {\n"
+            "                    if false {\n"
+            "                        if let Some(prev) = scope.get(name) {\n"
             "                            return Err(RumError::diagnostic_with_related(\n"
-            '                                "R0102",'
+            '                                "R0102",\n'
+            '                                crate::diag::diag_msg!("shadowed binder {name}"),\n'
+            "                                site.clone(),\n"
+            '                                "Rename the inner binder and its uses.",\n'
+            "                                vec![prev.span.clone()],\n"
+            "                            ));\n"
+            "                        }\n"
+            "                    }"
         ),
         killing_test="error_codes_and_precedence",
         diff_summary="bypass R0102 binder shadowing check in resolve()",
@@ -226,42 +239,54 @@ MUTANTS: tuple[RustMutant, ...] = (
         killing_test="layout_hash_covers_buffer_entries",
         diff_summary="omit buffer entries from canonical layout hash payload",
     ),
-)
-
-# Note: rust_resolve_allows_shadow above leaves an unmatched brace if we only add `if false {`.
-# Replace with a full block match so it compiles cleanly.
-_SHADOW_FIXED = RustMutant(
-    name="rust_resolve_allows_shadow",
-    target="crates/rumc-core/src/resolve.rs",
-    old=(
-        "                    if let Some(prev) = scope.get(name) {\n"
-        "                        return Err(RumError::diagnostic_with_related(\n"
-        '                            "R0102",\n'
-        '                            crate::diag::diag_msg!("shadowed binder {name}"),\n'
-        "                            site.clone(),\n"
-        '                            "Rename the inner binder and its uses.",\n'
-        "                            vec![prev.span.clone()],\n"
-        "                        ));\n"
-        "                    }"
+    RustMutant(
+        name="rust_wire_eager_root_work",
+        target="crates/rumc-core/src/hash.rs",
+        old="    let mut tasks = vec![Frame::ReadOps(root_len)];",
+        new="    let mut tasks: Vec<Frame> = (0..root_len).map(|_| Frame::ReadOps(1)).collect();",
+        killing_test="layout_wire_truncated_counts",
+        diff_summary="queue root operations eagerly from an untrusted wire count",
     ),
-    new=(
-        "                    if false {\n"
-        "                        if let Some(prev) = scope.get(name) {\n"
-        "                            return Err(RumError::diagnostic_with_related(\n"
-        '                                "R0102",\n'
-        '                                crate::diag::diag_msg!("shadowed binder {name}"),\n'
-        "                                site.clone(),\n"
-        '                                "Rename the inner binder and its uses.",\n'
-        "                                vec![prev.span.clone()],\n"
-        "                            ));\n"
-        "                        }\n"
-        "                    }"
+    RustMutant(
+        name="rust_r0401_omits_product",
+        target="crates/rumc-core/src/types.rs",
+        old='format!("dimension overflow for type {ty_desc}: product {product} exceeds u64")',
+        new='format!("dimension overflow for type {ty_desc}")',
+        killing_test="r0401_names_type_and_product",
+        diff_summary="omit exact product from R0401 dimension overflow message",
     ),
-    killing_test="error_codes_and_precedence",
-    diff_summary="bypass R0102 binder shadowing check in resolve()",
+    RustMutant(
+        name="rust_r0402_omits_buffer_and_type",
+        target="crates/rumc-core/src/lower.rs",
+        old="""                crate::diag::diag_msg!(
+                    "materialization needs {} elements, budget {}; largest buffer {} ({} elems), type {} ({})",
+                    n,
+                    self.dense,
+                    self.largest_buffer_name,
+                    self.largest_buffer_elems,
+                    ty_name,
+                    label
+                ),""",
+        new="""                {
+                    let _ = (&self.largest_buffer_name, self.largest_buffer_elems, ty_name, label);
+                    crate::diag::diag_msg!(
+                        "materialization needs {} elements, budget {}",
+                        n,
+                        self.dense
+                    )
+                },""",
+        killing_test="r0402_names_budget_largest_buffer_and_type",
+        diff_summary="omit largest buffer and type from Budget::reserve_for R0402 message",
+    ),
+    RustMutant(
+        name="rust_einsum_fusion_label_limit",
+        target="crates/rumc-core/src/lower.rs",
+        old="if order.len() > LETTERS.len() {",
+        new="if order.len() > 1000 {",
+        killing_test="einsum_fusion_limit_enforced",
+        diff_summary="bypass 52-label einsum fusion guard in make_bool_layout_inner",
+    ),
 )
-
-MUTANTS = (_SHADOW_FIXED,) + MUTANTS[1:]
 
 
 def _mem_available_kb() -> int:
@@ -309,7 +334,10 @@ def _run_one(mutant: RustMutant, shared_target: Path) -> bool:
         _apply_patch(ws, mutant)
 
         env = os.environ.copy()
-        env["CARGO_BUILD_JOBS"] = "8"
+        jobs = min(8, int(env.get("CARGO_BUILD_JOBS", "8")))
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be positive")
+        env["CARGO_BUILD_JOBS"] = str(jobs)
         env["CARGO_TARGET_DIR"] = str(shared_target)
 
         proc = subprocess.run(

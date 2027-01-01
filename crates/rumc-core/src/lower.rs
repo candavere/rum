@@ -34,6 +34,7 @@ struct Projection {
 pub struct Budget {
     pub root_span: crate::diag::Span,
     pub root_kind: TirKind,
+    pub root_ty: String,
     pub max_nat_support: u64,
     pub shared: SmallSet<u32>,
     pub dense: u64,
@@ -41,6 +42,8 @@ pub struct Budget {
     pub used: u64,
     pub basis_ops: u64,
     pub dense_buffers: u64,
+    pub largest_buffer_name: String,
+    pub largest_buffer_elems: u64,
     pub power_elems: u64,
     pub power_ops: u64,
     pub buffers: Vec<Buffer>,
@@ -58,9 +61,17 @@ impl Budget {
         max_nat_support: u64,
     ) -> Result<Self, RumError> {
         let root_node = &program.nodes[program.root.0 as usize];
+        #[cfg(not(kani))]
+        let root_ty = program
+            .root_ty()
+            .map(|t| format!("{t}"))
+            .unwrap_or_else(|| "unknown".to_string());
+        #[cfg(kani)]
+        let root_ty = String::new();
         let mut budget = Self {
             root_span: root_node.span.clone(),
             root_kind: root_node.kind,
+            root_ty,
             max_nat_support,
             shared,
             dense: max_dense,
@@ -68,6 +79,8 @@ impl Budget {
             used: 0,
             basis_ops: 0,
             dense_buffers: 0,
+            largest_buffer_name: "none".to_string(),
+            largest_buffer_elems: 0,
             power_elems: 0,
             power_ops: 0,
             buffers: Vec::new(),
@@ -85,19 +98,35 @@ impl Budget {
     }
 
     pub fn has_nat(&mut self, program: &TypedProgram, root: NodeId) -> Result<bool, RumError> {
-        let mut todo = vec![(root, false)];
-        while let Some((nid, done)) = todo.pop() {
-            if self.nat_cache.contains_key(&nid.0) {
-                continue;
-            }
-            let node = &program.nodes[nid.0 as usize];
-            if !node.children.is_empty() && !done {
-                todo.push((nid, true));
-                for &c in node.children.iter().rev() {
-                    todo.push((c, false));
+        enum Step {
+            Visit(NodeId),
+            Finish(NodeId),
+        }
+        let mut todo = vec![Step::Visit(root)];
+        while let Some(step) = todo.pop() {
+            let nid = match step {
+                Step::Visit(nid) => {
+                    if self.nat_cache.contains_key(&nid.0) {
+                        continue;
+                    }
+                    let node = &program.nodes[nid.0 as usize];
+                    if !node.children.is_empty() {
+                        todo.push(Step::Finish(nid));
+                        for &c in node.children.iter().rev() {
+                            todo.push(Step::Visit(c));
+                        }
+                        continue;
+                    }
+                    nid
                 }
-                continue;
-            }
+                Step::Finish(nid) => {
+                    if self.nat_cache.contains_key(&nid.0) {
+                        continue;
+                    }
+                    nid
+                }
+            };
+            let node = &program.nodes[nid.0 as usize];
             if matches!(node.kind, TirKind::Zero | TirKind::Numeral) {
                 let val: u64 = parse_u64_ascii(node.name.as_deref().unwrap_or("0")).unwrap_or(0);
                 let needed = val.checked_add(1).ok_or_else(|| {
@@ -165,20 +194,42 @@ impl Budget {
         Ok(())
     }
 
-    pub fn reserve(&self, n: u64) -> Result<(), RumError> {
+    pub fn note_buffer(&mut self, name: &str, elems: u64) {
+        if elems >= self.largest_buffer_elems {
+            self.largest_buffer_elems = elems;
+            #[cfg(not(kani))]
+            {
+                self.largest_buffer_name = name.to_string();
+            }
+            #[cfg(kani)]
+            {
+                let _ = name;
+            }
+        }
+    }
+
+    pub fn reserve_for(&self, n: u64, label: &str, ty_name: &str) -> Result<(), RumError> {
         if n > self.dense {
             return Err(RumError::layout_with_span(
                 "R0402",
                 crate::diag::diag_msg!(
-                    "materialization needs {} elements, budget {}",
+                    "materialization needs {} elements, budget {}; largest buffer {} ({} elems), type {} ({})",
                     n,
-                    self.dense
+                    self.dense,
+                    self.largest_buffer_name,
+                    self.largest_buffer_elems,
+                    ty_name,
+                    label
                 ),
                 self.root_span.clone(),
                 "Use a factored function or raise max_dense_elems.",
             ));
         }
         Ok(())
+    }
+
+    pub fn reserve(&self, n: u64) -> Result<(), RumError> {
+        self.reserve_for(n, "tensor", &self.root_ty)
     }
 
     pub fn emit_op(&mut self, op: Op, plan: &mut Vec<Op>) -> Result<ValueRef, RumError> {
@@ -195,13 +246,34 @@ impl Budget {
             && !matches!(op.tag.as_str(), "Input" | "Param" | "Reshape" | "Output")
         {
             let elems = checked_prod_u64(&op.shape)?;
-            self.reserve(elems)?;
+            #[cfg(not(kani))]
+            let ty_str = op
+                .ty
+                .as_ref()
+                .map(|t| format!("{t}"))
+                .unwrap_or_else(|| self.root_ty.clone());
+            #[cfg(kani)]
+            let ty_str = "";
+            self.reserve_for(elems, &op.tag, &ty_str)?;
         }
         let ty = op.ty.clone().unwrap_or(Type::Bool);
         let ref_idx = plan.len() as i64;
         plan.push(op);
         Ok(ValueRef { ref_idx, ty })
     }
+}
+
+fn natural_index(node: &crate::tir::TirNode, budget: &Budget) -> Result<(u64, u64), RumError> {
+    let idx = parse_u64_ascii(node.name.as_deref().unwrap_or("0")).unwrap_or(0);
+    let support = idx.checked_add(1).ok_or_else(|| {
+        RumError::layout(
+            "R0404",
+            "natural support overflow",
+            "Raise max_nat_support.",
+        )
+    })?;
+    budget.check_support(support)?;
+    Ok((idx, support))
 }
 
 pub fn coordinates(
@@ -333,16 +405,7 @@ fn eval_basis(
                             });
                         }
                         TirKind::Zero | TirKind::Numeral => {
-                            let idx =
-                                parse_u64_ascii(node.name.as_deref().unwrap_or("0")).unwrap_or(0);
-                            let sup = idx.checked_add(1).ok_or_else(|| {
-                                RumError::layout(
-                                    "R0404",
-                                    "natural support overflow",
-                                    "Raise max_nat_support.",
-                                )
-                            })?;
-                            budget.check_support(sup)?;
+                            let (idx, sup) = natural_index(node, budget)?;
                             result = Some(Projection {
                                 coords: vec![idx],
                                 support: sup,
@@ -494,7 +557,7 @@ fn eval_basis(
                     let is_nat = has_nat;
                     let mut used: SmallMap<u64, usize> = SmallMap::new();
                     for &w in &weights.coords {
-                        *used.entry(w).or_insert(0) += 1;
+                        *used.get_or_insert_with(w, || 0) += 1;
                     }
                     let horizon = if has_nat {
                         weights.support
@@ -763,8 +826,15 @@ fn must_nodes(
     applications: usize,
 ) -> SmallMap<u32, NodeId> {
     let mut memo: SmallMap<(u32, usize), SmallMap<u32, NodeId>> = SmallMap::new();
-    let mut todo = vec![(root, applications, false)];
-    while let Some((nid, pending, done)) = todo.pop() {
+    enum Step {
+        Visit(NodeId, usize),
+        Finish(NodeId, usize),
+    }
+    let mut todo: Vec<Step> = vec![Step::Visit(root, applications)];
+    while let Some(step) = todo.pop() {
+        let (nid, pending) = match step {
+            Step::Visit(nid, pending) | Step::Finish(nid, pending) => (nid, pending),
+        };
         let judgment = (nid.0, pending);
         if memo.contains_key(&judgment) {
             continue;
@@ -789,12 +859,15 @@ fn must_nodes(
         } else {
             n.children.iter().map(|&c| (c, 0)).collect()
         };
-        if !done && !children.is_empty() {
-            todo.push((nid, pending, true));
-            for &(c, args) in children.iter().rev() {
-                todo.push((c, args, false));
+        match step {
+            Step::Visit(_, _) if !children.is_empty() => {
+                todo.push(Step::Finish(nid, pending));
+                for &(c, args) in children.iter().rev() {
+                    todo.push(Step::Visit(c, args));
+                }
+                continue;
             }
-            continue;
+            Step::Visit(_, _) | Step::Finish(_, _) => {}
         }
         let mut nodes_map: SmallMap<u32, NodeId> = SmallMap::new();
         if n.kind == TirKind::If && !children.is_empty() {
@@ -918,8 +991,26 @@ impl Scope {
         let Some((dom, cod)) = fn_v.ty.as_fun() else {
             return Err(RumError::lir_violation("apply non-function"));
         };
-        let arg_dim = dom.dim()? as i64;
-        let res_dim = cod.dim()? as i64;
+        let arg_u = dom.dim()?;
+        let res_u = cod.dim()?;
+        let arg_dim = i64::try_from(arg_u).map_err(|_| {
+            RumError::layout(
+                "R0401",
+                crate::diag::diag_msg!(
+                    "dimension overflow for type {dom}: product {arg_u} exceeds i64"
+                ),
+                "Factor the type into smaller components.",
+            )
+        })?;
+        let res_dim = i64::try_from(res_u).map_err(|_| {
+            RumError::layout(
+                "R0401",
+                crate::diag::diag_msg!(
+                    "dimension overflow for type {cod}: product {res_u} exceeds i64"
+                ),
+                "Factor the type into smaller components.",
+            )
+        })?;
         let flat = self.reshape(budget, arg_v, vec![arg_dim])?;
         let out = self.emit(
             budget,
@@ -928,6 +1019,18 @@ impl Scope {
                 .with_ty(cod.clone()),
         )?;
         self.reshape(budget, &out, cod.shape()?)
+    }
+
+    fn apply_pending(
+        &mut self,
+        budget: &mut Budget,
+        mut value: ValueRef,
+        pending: &[ValueRef],
+    ) -> Result<ValueRef, RumError> {
+        for arg in pending {
+            value = self.apply(budget, &value, arg)?;
+        }
+        Ok(value)
     }
 
     fn closure(
@@ -947,12 +1050,27 @@ impl Scope {
             ty = Type::fun(env[k].ty.clone(), ty);
         }
         let d = ty.dim()?;
-        budget.reserve(d)?;
+        #[cfg(not(kani))]
+        let closure_ty = format!("{ty}");
+        #[cfg(kani)]
+        let closure_ty = "";
+        budget.reserve_for(d, "closure", &closure_ty)?;
         let next_buf = budget.dense_buffers.checked_add(d).ok_or_else(|| {
-            RumError::layout("R0402", "buffer budget overflow", "Factor the map.")
+            RumError::layout(
+                "R0402",
+                crate::diag::diag_msg!(
+                    "materialization needs >u64 elements, budget {}; largest buffer {} ({} elems), type {} (closure_buffers)",
+                    budget.dense,
+                    budget.largest_buffer_name,
+                    budget.largest_buffer_elems,
+                    closure_ty
+                ),
+                "Factor the map or raise max_dense_elems.",
+            )
         })?;
-        budget.reserve(next_buf)?;
+        budget.reserve_for(next_buf, "closure_buffers", &closure_ty)?;
         budget.dense_buffers = next_buf;
+        budget.note_buffer(&format!("closure_{}", budget.buffers.len()), d);
 
         let mut entries: Vec<(u64, u64)> = Vec::new();
         if d > 0 {
@@ -1116,33 +1234,41 @@ impl Scope {
 fn checked_prod_u64_vec(vals: &[u64]) -> Result<u64, RumError> {
     let mut acc: u64 = 1;
     for &v in vals {
-        acc = acc
-            .checked_mul(v)
-            .ok_or_else(|| RumError::layout("R0401", "product exceeds u64", "Factor the type."))?;
+        acc = match acc.checked_mul(v) {
+            Some(next) => next,
+            None => {
+                #[cfg(not(kani))]
+                let product = (acc as u128) * (v as u128);
+                #[cfg(kani)]
+                let product = 0u128;
+                return Err(RumError::layout(
+                    "R0401",
+                    crate::diag::diag_msg!(
+                        "dimension overflow for dims {vals:?}: product {product} exceeds u64"
+                    ),
+                    "Factor the type into smaller components.",
+                ));
+            }
+        };
     }
     Ok(acc)
 }
 
-fn cartesian_product(bounds: &[u64]) -> Vec<Vec<u64>> {
-    if bounds.is_empty() {
-        return vec![Vec::new()];
-    }
-    if bounds.contains(&0) {
-        return Vec::new();
-    }
-    let mut out = vec![Vec::with_capacity(bounds.len())];
-    for &b in bounds {
-        let mut next = Vec::with_capacity(out.len().saturating_mul(b as usize));
-        for prefix in &out {
-            for j in 0..b {
-                let mut row = prefix.clone();
-                row.push(j);
-                next.push(row);
+fn cartesian_product(bounds: &[u64]) -> impl Iterator<Item = Vec<u64>> + '_ {
+    std::iter::successors(
+        (!bounds.contains(&0)).then(|| vec![0; bounds.len()]),
+        move |row| {
+            let mut next = row.clone();
+            for (coord, &bound) in next.iter_mut().zip(bounds).rev() {
+                *coord += 1;
+                if *coord < bound {
+                    return Some(next);
+                }
+                *coord = 0;
             }
-        }
-        out = next;
-    }
-    out
+            None
+        },
+    )
 }
 
 pub fn lower_raw(
@@ -1205,6 +1331,16 @@ pub fn lower_raw_inner(
         )?;
         root_args.push(arg);
         ty = cod.clone();
+    }
+
+    enum IfStage {
+        Left {
+            right_scope: usize,
+            right: NodeId,
+            right_env: SmallMap<CaptureKey, ValueRef>,
+            right_pending: Vec<ValueRef>,
+        },
+        Right(Region),
     }
 
     enum Task {
@@ -1289,8 +1425,7 @@ pub fn lower_raw_inner(
         IfBranchDone {
             branch_scope: usize,
             signature: Vec<Slot>,
-            is_right: bool,
-            left_region: Option<Region>,
+            stage: IfStage,
             scope_idx: usize,
             selector: ValueRef,
             outer_refs: Vec<i64>,
@@ -1312,13 +1447,10 @@ pub fn lower_raw_inner(
     while let Some(task) = tasks.pop() {
         match task {
             Task::ApplyPending { scope_idx, pending } => {
-                let mut v = vals
+                let v = vals
                     .pop()
                     .ok_or_else(|| RumError::lir_violation("missing value"))?;
-                for arg in &pending {
-                    v = scopes[scope_idx].apply(&mut budget, &v, arg)?;
-                }
-                vals.push(v);
+                vals.push(scopes[scope_idx].apply_pending(&mut budget, v, &pending)?);
             }
             Task::Succ { scope_idx } => {
                 let operand = vals
@@ -1490,10 +1622,11 @@ pub fn lower_raw_inner(
                     .map(|v| v.ty.dim())
                     .collect::<Result<Vec<_>, _>>()?;
                 let combinations = checked_prod_u64_vec(&pending_dims)?;
+                budget.basis_step(combinations)?;
                 budget.basis_step(checked_prod_u64_vec(&bounds)?)?;
                 let mut rows: Vec<Vec<u64>> = Vec::new();
                 if bounds.iter().all(|&b| b > 0) {
-                    let curried_all = cartesian_product(&pending_dims);
+                    let curried_all: Vec<_> = cartesian_product(&pending_dims).collect();
                     for assignment in cartesian_product(&bounds) {
                         let mut bindings = SmallMap::new();
                         for (i, &k) in keys.iter().enumerate() {
@@ -1663,65 +1796,36 @@ pub fn lower_raw_inner(
                     })
                     .collect::<Result<Vec<_>, RumError>>()?;
 
+                let mut branch_args = |scope: &mut Scope| -> Result<_, RumError> {
+                    let mut args = Vec::with_capacity(signature.len());
+                    for (i, s) in signature.iter().enumerate() {
+                        args.push(
+                            scope.emit(
+                                &mut budget,
+                                Op::simple("Param", Vec::new(), s.shape.clone())
+                                    .with_slot(i as i64)
+                                    .with_ty(s.ty.clone()),
+                            )?,
+                        );
+                    }
+                    let local = keys.iter().copied().zip(args.iter().cloned()).collect();
+                    Ok((local, args.split_off(keys.len())))
+                };
                 let left_scope = scopes.len();
                 scopes.push(Scope::new());
-                let mut left_args = Vec::with_capacity(signature.len());
-                for (i, s) in signature.iter().enumerate() {
-                    left_args.push(
-                        scopes[left_scope].emit(
-                            &mut budget,
-                            Op::simple("Param", Vec::new(), s.shape.clone())
-                                .with_slot(i as i64)
-                                .with_ty(s.ty.clone()),
-                        )?,
-                    );
-                }
-                let mut left_local = SmallMap::new();
-                for (i, &k) in keys.iter().enumerate() {
-                    left_local.insert(k, left_args[i].clone());
-                }
-                let left_pending = left_args[keys.len()..].to_vec();
-
+                let (left_local, left_pending) = branch_args(&mut scopes[left_scope])?;
                 let right_scope = scopes.len();
                 scopes.push(Scope::new());
-                let mut right_args = Vec::with_capacity(signature.len());
-                for (i, s) in signature.iter().enumerate() {
-                    right_args.push(
-                        scopes[right_scope].emit(
-                            &mut budget,
-                            Op::simple("Param", Vec::new(), s.shape.clone())
-                                .with_slot(i as i64)
-                                .with_ty(s.ty.clone()),
-                        )?,
-                    );
-                }
-                let mut right_local = SmallMap::new();
-                for (i, &k) in keys.iter().enumerate() {
-                    right_local.insert(k, right_args[i].clone());
-                }
-                let right_pending = right_args[keys.len()..].to_vec();
-
-                // Evaluate left branch first, then right branch (matching Python yield order).
-                tasks.push(Task::IfBranchDone {
-                    branch_scope: right_scope,
-                    signature: signature.clone(),
-                    is_right: true,
-                    left_region: None,
-                    scope_idx,
-                    selector: selector.clone(),
-                    outer_refs: outer_refs.clone(),
-                });
-                tasks.push(Task::Expr {
-                    scope_idx: right_scope,
-                    nid: right,
-                    env: right_local,
-                    pending: right_pending,
-                });
+                let (right_env, right_pending) = branch_args(&mut scopes[right_scope])?;
                 tasks.push(Task::IfBranchDone {
                     branch_scope: left_scope,
                     signature,
-                    is_right: false,
-                    left_region: None,
+                    stage: IfStage::Left {
+                        right_scope,
+                        right,
+                        right_env,
+                        right_pending,
+                    },
                     scope_idx,
                     selector,
                     outer_refs,
@@ -1736,8 +1840,7 @@ pub fn lower_raw_inner(
             Task::IfBranchDone {
                 branch_scope,
                 signature,
-                is_right,
-                left_region,
+                stage,
                 scope_idx,
                 selector,
                 outer_refs,
@@ -1750,36 +1853,39 @@ pub fn lower_raw_inner(
                     plan: std::mem::take(&mut scopes[branch_scope].plan),
                     result: answer.ref_idx,
                 };
-                if !is_right {
-                    // Store left region on the matching right Task::IfBranchDone below it.
-                    let mut patched = false;
-                    for t in tasks.iter_mut().rev() {
-                        if let Task::IfBranchDone {
-                            is_right: true,
-                            left_region: slot @ None,
-                            ..
-                        } = t
-                        {
-                            *slot = Some(region.clone());
-                            patched = true;
-                            break;
-                        }
+                match stage {
+                    IfStage::Left {
+                        right_scope,
+                        right,
+                        right_env,
+                        right_pending,
+                    } => {
+                        tasks.push(Task::IfBranchDone {
+                            branch_scope: right_scope,
+                            signature: region.params.clone(),
+                            stage: IfStage::Right(region),
+                            scope_idx,
+                            selector,
+                            outer_refs,
+                        });
+                        tasks.push(Task::Expr {
+                            scope_idx: right_scope,
+                            nid: right,
+                            env: right_env,
+                            pending: right_pending,
+                        });
                     }
-                    if !patched {
-                        return Err(RumError::lir_violation("missing right branch continuation"));
+                    IfStage::Right(left_region) => {
+                        let mut args = vec![selector.ref_idx];
+                        args.extend(outer_refs);
+                        let v = scopes[scope_idx].emit(
+                            &mut budget,
+                            Op::simple("IfRegion", args, answer.ty.shape()?)
+                                .with_ty(answer.ty)
+                                .with_branches(vec![left_region, region]),
+                        )?;
+                        vals.push(v);
                     }
-                } else {
-                    let left_reg = left_region
-                        .ok_or_else(|| RumError::lir_violation("missing left region"))?;
-                    let mut args = vec![selector.ref_idx];
-                    args.extend(outer_refs);
-                    let v = scopes[scope_idx].emit(
-                        &mut budget,
-                        Op::simple("IfRegion", args, answer.ty.shape()?)
-                            .with_ty(answer.ty)
-                            .with_branches(vec![left_reg, region]),
-                    )?;
-                    vals.push(v);
                 }
             }
             Task::Expr {
@@ -1795,11 +1901,7 @@ pub fn lower_raw_inner(
                     .ok_or_else(|| RumError::lir_violation("missing node type"))?;
 
                 if let Some(val) = env.get(&CaptureKey::Node(nid.0)).cloned() {
-                    let mut v = val;
-                    for arg in &pending {
-                        v = scopes[scope_idx].apply(&mut budget, &v, arg)?;
-                    }
-                    vals.push(v);
+                    vals.push(scopes[scope_idx].apply_pending(&mut budget, val, &pending)?);
                     continue;
                 }
 
@@ -1808,13 +1910,10 @@ pub fn lower_raw_inner(
                         let b = node
                             .binder
                             .ok_or_else(|| RumError::lir_violation("missing binder"))?;
-                        let mut v = env.get(&CaptureKey::Binder(b)).cloned().ok_or_else(|| {
+                        let v = env.get(&CaptureKey::Binder(b)).cloned().ok_or_else(|| {
                             RumError::lir_violation("unbound var during lowering")
                         })?;
-                        for arg in &pending {
-                            v = scopes[scope_idx].apply(&mut budget, &v, arg)?;
-                        }
-                        vals.push(v);
+                        vals.push(scopes[scope_idx].apply_pending(&mut budget, v, &pending)?);
                     }
                     TirKind::Extern => {
                         let name = node.name.as_deref().unwrap_or("");
@@ -1825,7 +1924,7 @@ pub fn lower_raw_inner(
                         let Some((domain, codomain)) = n_ty.as_fun() else {
                             return Err(RumError::lir_violation("extern not a function"));
                         };
-                        let mut v = if !pending.is_empty() {
+                        let v = if !pending.is_empty() {
                             let first = pending.remove(0);
                             scopes[scope_idx].emit(
                                 &mut budget,
@@ -1865,34 +1964,20 @@ pub fn lower_raw_inner(
                                     .with_branches(vec![graph]),
                             )?
                         };
-                        for arg in &pending {
-                            v = scopes[scope_idx].apply(&mut budget, &v, arg)?;
-                        }
-                        vals.push(v);
+                        vals.push(scopes[scope_idx].apply_pending(&mut budget, v, &pending)?);
                     }
                     TirKind::True | TirKind::False => {
                         let idx = if node.kind == TirKind::True { 0 } else { 1 };
-                        let mut v = scopes[scope_idx].emit(
+                        let v = scopes[scope_idx].emit(
                             &mut budget,
                             Op::simple("Basis", Vec::new(), vec![2])
                                 .with_index(idx)
                                 .with_ty(Type::Bool),
                         )?;
-                        for arg in &pending {
-                            v = scopes[scope_idx].apply(&mut budget, &v, arg)?;
-                        }
-                        vals.push(v);
+                        vals.push(scopes[scope_idx].apply_pending(&mut budget, v, &pending)?);
                     }
                     TirKind::Zero | TirKind::Numeral => {
-                        let idx = parse_u64_ascii(node.name.as_deref().unwrap_or("0")).unwrap_or(0);
-                        let sup = idx.checked_add(1).ok_or_else(|| {
-                            RumError::layout(
-                                "R0404",
-                                "natural support overflow",
-                                "Raise max_nat_support.",
-                            )
-                        })?;
-                        budget.check_support(sup)?;
+                        let (idx, _) = natural_index(node, &budget)?;
                         let v = scopes[scope_idx].emit(
                             &mut budget,
                             Op::simple("Basis", Vec::new(), vec![-1])
@@ -1958,87 +2043,77 @@ pub fn lower_raw_inner(
                         let arg_has_nat_cap = captures(&normalized, arg_node, &env)
                             .iter()
                             .any(|k| env[k].ty == Type::Nat);
-                        if budget.external.get(&nid.0).copied().unwrap_or(false) || arg_has_nat_cap
-                        {
-                            tasks.push(Task::AppDynamic {
-                                scope_idx,
-                                fn_node,
-                                env: env.clone(),
-                                pending,
+                        let dynamic = budget.external.get(&nid.0).copied().unwrap_or(false)
+                            || arg_has_nat_cap;
+                        let factored = if dynamic {
+                            false
+                        } else {
+                            let head_node = &normalized.nodes[head.0 as usize];
+                            let any_tail_nat = terms[1..].iter().any(|&t| {
+                                captures(&normalized, t, &env)
+                                    .iter()
+                                    .any(|k| env[k].ty == Type::Nat)
                             });
-                            tasks.push(Task::Expr {
-                                scope_idx,
-                                nid: arg_node,
-                                env,
-                                pending: Vec::new(),
+                            let any_fun_nonvar = terms.iter().any(|&t| {
+                                let tn = &normalized.nodes[t.0 as usize];
+                                normalized
+                                    .ty_of(tn.ty)
+                                    .map(|ty| ty.is_fun())
+                                    .unwrap_or(false)
+                                    && tn.kind != TirKind::Var
                             });
-                            continue;
-                        }
-                        let head_node = &normalized.nodes[head.0 as usize];
-                        let any_tail_nat = terms[1..].iter().any(|&t| {
-                            captures(&normalized, t, &env)
-                                .iter()
-                                .any(|k| env[k].ty == Type::Nat)
-                        });
-                        let any_fun_nonvar = terms.iter().any(|&t| {
-                            let tn = &normalized.nodes[t.0 as usize];
+                            !out_ty.is_fun()
+                                && (head_node.kind == TirKind::Var
+                                    || env.contains_key(&CaptureKey::Node(head.0)))
+                                && !any_tail_nat
+                                && any_fun_nonvar
+                        };
+                        let captured = !factored && !dynamic && {
+                            let arg_n = &normalized.nodes[arg_node.0 as usize];
                             normalized
-                                .ty_of(tn.ty)
-                                .map(|ty| ty.is_fun())
+                                .ty_of(arg_n.ty)
+                                .map(|t| t.is_fun())
                                 .unwrap_or(false)
-                                && tn.kind != TirKind::Var
-                        });
-                        if !out_ty.is_fun()
-                            && (head_node.kind == TirKind::Var
-                                || env.contains_key(&CaptureKey::Node(head.0)))
-                            && !any_tail_nat
-                            && any_fun_nonvar
-                        {
+                                && arg_n.kind != TirKind::Var
+                                && !out_ty.is_fun()
+                        };
+                        let (task, next) = if factored {
                             terms.reverse();
-                            tasks.push(Task::AppFactors {
-                                scope_idx,
-                                terms,
-                                env: env.clone(),
-                                pending,
-                            });
-                            tasks.push(Task::Expr {
-                                scope_idx,
-                                nid: head,
-                                env,
-                                pending: Vec::new(),
-                            });
-                            continue;
-                        }
-                        let arg_n = &normalized.nodes[arg_node.0 as usize];
-                        let arg_is_fun = normalized
-                            .ty_of(arg_n.ty)
-                            .map(|t| t.is_fun())
-                            .unwrap_or(false);
-                        if arg_is_fun && arg_n.kind != TirKind::Var && !out_ty.is_fun() {
-                            tasks.push(Task::AppCaptured {
-                                scope_idx,
+                            (
+                                Task::AppFactors {
+                                    scope_idx,
+                                    terms,
+                                    env: env.clone(),
+                                    pending,
+                                },
+                                head,
+                            )
+                        } else if captured {
+                            (
+                                Task::AppCaptured {
+                                    scope_idx,
+                                    arg_node,
+                                    out_ty,
+                                    env: env.clone(),
+                                    pending,
+                                },
+                                fn_node,
+                            )
+                        } else {
+                            (
+                                Task::AppDynamic {
+                                    scope_idx,
+                                    fn_node,
+                                    env: env.clone(),
+                                    pending,
+                                },
                                 arg_node,
-                                out_ty,
-                                env: env.clone(),
-                                pending,
-                            });
-                            tasks.push(Task::Expr {
-                                scope_idx,
-                                nid: fn_node,
-                                env,
-                                pending: Vec::new(),
-                            });
-                            continue;
-                        }
-                        tasks.push(Task::AppDynamic {
-                            scope_idx,
-                            fn_node,
-                            env: env.clone(),
-                            pending,
-                        });
+                            )
+                        };
+                        tasks.push(task);
                         tasks.push(Task::Expr {
                             scope_idx,
-                            nid: arg_node,
+                            nid: next,
                             env,
                             pending: Vec::new(),
                         });
@@ -2211,10 +2286,7 @@ fn seal_and_verify_lower(raw: Layout) -> Result<Layout, RumError> {
 }
 
 #[cfg(kani)]
-fn seal_and_verify_lower(raw: Layout) -> Result<Layout, RumError> {
-    verify_lir_unsealed(&raw)?;
-    Ok(raw)
-}
+use crate::kani_support::seal_and_verify_lower;
 
 fn count_bool_basis(plan: &[Op]) -> u64 {
     let mut count: u64 = 0;
@@ -2243,25 +2315,26 @@ fn literal_weights(
     }
     // Collect scope paths in BFS order, then convert in reverse order to match
     // deterministic buffer numbering across nested regions.
-    let mut paths: Vec<Vec<(usize, usize)>> = vec![Vec::new()];
-    let mut i = 0;
-    while i < paths.len() {
-        let p = paths[i].clone();
+    let mut paths: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut queue: std::collections::VecDeque<Vec<(usize, usize)>> =
+        std::collections::VecDeque::from([Vec::new()]);
+    while let Some(p) = queue.pop_front() {
         let scope = get_scope_ref(root, &p);
         for (oi, op) in scope.iter().enumerate() {
             for bi in 0..op.branches.len() {
                 let mut child = p.clone();
                 child.push((oi, bi));
-                paths.push(child);
+                queue.push_back(child);
             }
         }
-        i += 1;
+        paths.push(p);
     }
     for p in paths.into_iter().rev() {
         let scope = get_scope_mut(root, &p);
         for op in scope.iter_mut() {
             if op.tag == "Basis" && op.ty.as_ref() == Some(&Type::Bool) {
                 let name = format!("literal_{}", budget.buffers.len());
+                budget.note_buffer(&name, 2);
                 budget.buffers.push(Buffer {
                     name: name.clone(),
                     shape: op.shape.clone(),
@@ -2313,6 +2386,16 @@ pub fn make_bool_layout_inner(
     let mut parents: Vec<usize> = Vec::new();
     let mut factors: Vec<(i64, Vec<usize>)> = Vec::new();
 
+    #[cfg(not(kani))]
+    let root_ty_desc = program
+        .root_ty()
+        .map(|t| format!("{t}"))
+        .unwrap_or_else(|| "Bool".to_string());
+    #[cfg(kani)]
+    let root_ty_desc = "Bool";
+    let mut largest_buf_name = "none";
+    let mut largest_buf_elems: u64 = 0;
+
     let budget_check = |n: u64| -> Result<(), RumError> {
         if n > max_ops {
             return Err(RumError::layout_with_span(
@@ -2328,7 +2411,11 @@ pub fn make_bool_layout_inner(
         Ok(())
     };
 
-    let emit = |op: Op, ops: &mut Vec<Op>| -> Result<i64, RumError> {
+    let emit = |op: Op,
+                ops: &mut Vec<Op>,
+                largest_name: &str,
+                largest_elems: u64|
+     -> Result<i64, RumError> {
         budget_check((ops.len() + 1) as u64)?;
         if !matches!(op.tag.as_str(), "Input" | "Output" | "Reshape") {
             let elems = checked_prod_u64(&op.shape)?;
@@ -2336,7 +2423,7 @@ pub fn make_bool_layout_inner(
                 return Err(RumError::layout(
                     "R0402",
                     crate::diag::diag_msg!(
-                        "{} {} needs {elems} elements, budget {max_dense}",
+                        "{} {} needs {elems} elements, budget {max_dense}; largest buffer {largest_name} ({largest_elems} elems), type {root_ty_desc}",
                         op.tag,
                         format_shape(&op.shape)
                     ),
@@ -2358,9 +2445,13 @@ pub fn make_bool_layout_inner(
     };
 
     let find = |mut x: usize, parents: &mut [usize]| -> usize {
-        while parents[x] != x {
-            parents[x] = parents[parents[x]];
-            x = parents[x];
+        for _ in 0..parents.len() {
+            let p = parents[x];
+            if p == x {
+                return x;
+            }
+            parents[x] = parents[p];
+            x = p;
         }
         x
     };
@@ -2402,11 +2493,18 @@ pub fn make_bool_layout_inner(
         let mut r = emit(
             Op::simple("Input", Vec::new(), dims.clone()).with_slot(slot as i64),
             &mut ops,
+            largest_buf_name,
+            largest_buf_elems,
         )?;
         let bundle = fresh(dom.width(), &mut parents);
         let target_dims = vec![2i64; bundle.len()];
         if dims != target_dims {
-            r = emit(Op::simple("Reshape", vec![r], target_dims), &mut ops)?;
+            r = emit(
+                Op::simple("Reshape", vec![r], target_dims),
+                &mut ops,
+                largest_buf_name,
+                largest_buf_elems,
+            )?;
         }
         factors.push((r, bundle.clone()));
         bundles.push(bundle);
@@ -2470,14 +2568,22 @@ pub fn make_bool_layout_inner(
                         shape: vec![2],
                         entries: vec![(index, 1)],
                     });
+                    if 2 >= largest_buf_elems {
+                        largest_buf_name = "literal";
+                        largest_buf_elems = 2;
+                    }
                     emit(
                         Op::simple("ConstTensor", Vec::new(), vec![2]).with_buf("literal"),
                         &mut ops,
+                        largest_buf_name,
+                        largest_buf_elems,
                     )?
                 } else {
                     emit(
                         Op::simple("Basis", Vec::new(), vec![2]).with_index(index as i64),
                         &mut ops,
+                        largest_buf_name,
+                        largest_buf_elems,
                     )?
                 };
                 factors.push((r, cur_ports));
@@ -2487,52 +2593,83 @@ pub fn make_bool_layout_inner(
 
     const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
-    let contract =
-        |items: &[(i64, Vec<usize>)], ops: &mut Vec<Op>| -> Result<(i64, Vec<usize>), RumError> {
-            let mut counts: SmallMap<usize, usize> = SmallMap::new();
-            let mut order: Vec<usize> = Vec::new();
-            for (_, wires) in items {
-                for &k in wires {
-                    let entry = counts.entry(k).or_insert_with(|| {
-                        order.push(k);
-                        0
-                    });
-                    *entry += 1;
-                }
+    let contract = |items: &[(i64, Vec<usize>)],
+                    ops: &mut Vec<Op>,
+                    largest_name: &str,
+                    largest_elems: u64|
+     -> Result<(i64, Vec<usize>), RumError> {
+        let mut counts: SmallMap<usize, usize> = SmallMap::new();
+        let mut order: Vec<usize> = Vec::new();
+        for (_, wires) in items {
+            for &k in wires {
+                let entry = counts.get_or_insert_with(k, || {
+                    order.push(k);
+                    0
+                });
+                *entry += 1;
             }
-            if order.len() > LETTERS.len() {
-                return Err(RumError::layout(
+        }
+        if order.len() > LETTERS.len() {
+            let needed: u128 = 1u128 << order.len().min(127);
+            return Err(RumError::layout(
                     "R0402",
-                    crate::diag::diag_msg!("{} contraction labels exceed 52", order.len()),
-                    "Factor the map into smaller functions.",
+                    crate::diag::diag_msg!(
+                        "einsum fusion needs {needed} elements ({} contraction labels exceed 52), budget {max_dense}; largest buffer {largest_name} ({largest_elems} elems), type {root_ty_desc}",
+                        order.len()
+                    ),
+                    "Factor the map into smaller functions or raise max_dense_elems.",
                 ));
-            }
-            let mut labels: SmallMap<usize, char> = SmallMap::new();
-            for (i, &k) in order.iter().enumerate() {
-                labels.insert(k, LETTERS[i] as char);
-            }
-            let out_wires: Vec<usize> = order.into_iter().filter(|k| counts[k] == 1).collect();
-            let lhs = items
-                .iter()
-                .map(|(_, ws)| {
-                    let mut s = String::from("...");
-                    for k in ws {
-                        s.push(labels[k]);
-                    }
-                    s
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut rhs = String::from("...");
-            for k in &out_wires {
-                rhs.push(labels[k]);
-            }
-            let spec = format!("{lhs}->{rhs}");
-            let args: Vec<i64> = items.iter().map(|&(r, _)| r).collect();
-            let out_shape = vec![2i64; out_wires.len()];
-            let r = emit(Op::simple("Einsum", args, out_shape).with_spec(spec), ops)?;
-            Ok((r, out_wires))
-        };
+        }
+        let mut labels: SmallMap<usize, char> = SmallMap::new();
+        for (i, &k) in order.iter().enumerate() {
+            labels.insert(k, LETTERS[i] as char);
+        }
+        let out_wires: Vec<usize> = order.into_iter().filter(|k| counts[k] == 1).collect();
+        let out_elems = 1u64.checked_shl(out_wires.len() as u32).ok_or_else(|| {
+            RumError::layout(
+                "R0401",
+                crate::diag::diag_msg!(
+                    "dimension overflow for type {root_ty_desc}: einsum output has {} Bool axes",
+                    out_wires.len()
+                ),
+                "Factor the map into smaller functions.",
+            )
+        })?;
+        if out_elems > max_dense {
+            return Err(RumError::layout(
+                    "R0402",
+                    crate::diag::diag_msg!(
+                        "einsum fusion needs {out_elems} elements, budget {max_dense}; largest buffer {largest_name} ({largest_elems} elems), type {root_ty_desc}"
+                    ),
+                    "Raise max_dense_elems or factor the map.",
+                ));
+        }
+        let lhs = items
+            .iter()
+            .map(|(_, ws)| {
+                let mut s = String::from("...");
+                for k in ws {
+                    s.push(labels[k]);
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut rhs = String::from("...");
+        for k in &out_wires {
+            rhs.push(labels[k]);
+        }
+        let spec = format!("{lhs}->{rhs}");
+        let args: Vec<i64> = items.iter().map(|&(r, _)| r).collect();
+        let out_shape = vec![2i64; out_wires.len()];
+        let r = emit(
+            Op::simple("Einsum", args, out_shape).with_spec(spec),
+            ops,
+            largest_name,
+            largest_elems,
+        )?;
+        Ok((r, out_wires))
+    };
 
     let mut active: SmallMap<i64, Vec<usize>> = SmallMap::new();
     let mut active_order: Vec<i64> = Vec::new();
@@ -2540,7 +2677,7 @@ pub fn make_bool_layout_inner(
         let wires: Vec<usize> = p.into_iter().map(|w| find(w, &mut parents)).collect();
         let uniq: SmallSet<usize> = wires.iter().copied().collect();
         let (final_r, final_w) = if uniq.len() != wires.len() {
-            contract(&[(r, wires)], &mut ops)?
+            contract(&[(r, wires)], &mut ops, largest_buf_name, largest_buf_elems)?
         } else {
             (r, wires)
         };
@@ -2557,7 +2694,7 @@ pub fn make_bool_layout_inner(
                 for &k in wires {
                     if let Some(&prev) = edges.get(&k) {
                         let pair = (prev, r);
-                        let e = pairs.entry(pair).or_insert_with(|| {
+                        let e = pairs.get_or_insert_with(pair, || {
                             pair_order.push(pair);
                             0
                         });
@@ -2579,7 +2716,12 @@ pub fn make_bool_layout_inner(
             .ok_or_else(|| RumError::lir_violation("disconnected tensor graph"))?;
         let w0 = active.remove(&best.0).unwrap_or_default();
         let w1 = active.remove(&best.1).unwrap_or_default();
-        let (new_r, new_w) = contract(&[(best.0, w0), (best.1, w1)], &mut ops)?;
+        let (new_r, new_w) = contract(
+            &[(best.0, w0), (best.1, w1)],
+            &mut ops,
+            largest_buf_name,
+            largest_buf_elems,
+        )?;
         active_order.retain(|&x| x != best.0 && x != best.1);
         active_order.push(new_r);
         active.insert(new_r, new_w);
@@ -2593,7 +2735,12 @@ pub fn make_bool_layout_inner(
     if final_w.as_slice() != [expected_wire] {
         return Err(RumError::lir_violation("unexpected free axes"));
     }
-    emit(Op::simple("Output", vec![final_r], vec![2]), &mut ops)?;
+    emit(
+        Op::simple("Output", vec![final_r], vec![2]),
+        &mut ops,
+        largest_buf_name,
+        largest_buf_elems,
+    )?;
     let raw = Layout {
         version: RUM_IR_VERSION,
         inputs,
@@ -2647,11 +2794,13 @@ pub fn lower_regions_and_finish_inner(
     max_nat_support: u64,
     seal: bool,
 ) -> Result<Layout, RumError> {
-    let prog = if !program.externs.is_empty() {
-        expose_inputs(program)?
+    let exposed;
+    let prog = if program.externs.is_empty() {
+        program
     } else {
-        program.clone()
+        exposed = expose_inputs(program)?;
+        &exposed
     };
-    let raw = lower_raw_inner(&prog, max_dense, max_ops, max_nat_support, seal)?;
+    let raw = lower_raw_inner(prog, max_dense, max_ops, max_nat_support, seal)?;
     finish_inner(raw, max_nat_support, max_dense, max_ops, seal)
 }

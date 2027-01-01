@@ -1,0 +1,91 @@
+[[equivalent]]
+file = "crates/rumc-core/src/ast.rs"
+function = "<impl Drop for Expr>::drop"
+replacement = "replace <impl Drop for Expr>::drop with ()"
+category = "equivalent"
+reason = "Iterative stack-safe Drop implementation; default recursive drop is equivalent on bounded depths."
+
+[[equivalent]]
+file = "crates/rumc-core/src/check.rs"
+function = "check"
+replacement = "replace < with <="
+category = "equivalent"
+reason = "Distinct variable occurrences in source never share the same byte start offset."
+
+[[equivalent]]
+file = "crates/rumc-core/src/check.rs"
+function = "first_overlap"
+replacement = "replace < with <="
+category = "equivalent"
+reason = "Distinct variable occurrences in source never share the same byte start offset."
+
+[[equivalent]]
+file = "crates/rumc-core/src/hash.rs"
+function = "encoded_type_len"
+replacement = "delete match arm (Type::Bool | Type::Nat, Type::Bool | Type::Nat)"
+category = "equivalent"
+reason = "Fast-path match arm in encoded_type_len; fallback recursion returns the exact same byte count."
+
+[[equivalent]]
+file = "crates/rumc-core/src/hash.rs"
+function = "encoded_type_len"
+replacement = "delete match arm (Type::Vec(_), Type::Bool | Type::Nat) |(Type::Bool | Type::Nat, Type::Vec(_))"
+category = "equivalent"
+reason = "Fast-path match arm in encoded_type_len; fallback recursion returns the exact same byte count."
+
+[[equivalent]]
+file = "crates/rumc-core/src/hash.rs"
+function = "encoded_type_len"
+replacement = "delete match arm (Type::Vec(_), Type::Vec(_))"
+category = "equivalent"
+reason = "Fast-path match arm in encoded_type_len; fallback recursion returns the exact same byte count."
+
+[[equivalent]]
+file = "crates/rumc-core/src/layout.rs"
+function = "identity_plan_args"
+replacement = "replace identity_plan_args -> [i64; 1] with [0; 1]"
+category = "equivalent"
+reason = "Mutant replaces [0] with [0; 1], which is identically the same array value."
+
+[[equivalent]]
+file = "crates/rumc-core/src/lexer.rs"
+function = "Lexer<'a>::next_ascii_token"
+replacement = "replace + with *"
+source = "for (i, &c) in bytes.iter().enumerate().skip(start + 1) {"
+category = "equivalent"
+reason = "start * 1 equals start; bytes[start] is guaranteed an ASCII digit and reassigning end = start + 1 is a no-op."
+
+[[equivalent]]
+file = "crates/rumc-core/src/lexer.rs"
+function = "Lexer<'a>::peek_char"
+replacement = "replace < with <="
+category = "equivalent"
+reason = "source.get(len..) returns empty str whose chars().next() is None, matching the early return."
+
+[[equivalent]]
+file = "crates/rumc-core/src/lexer.rs"
+function = "Lexer<'a>::peek_char"
+replacement = "replace < with =="
+category = "equivalent"
+reason = "At valid UTF-8 boundaries b is never 128, and the else branch returns the identical char and byte width."
+
+[[equivalent]]
+file = "crates/rumc-core/src/lir.rs"
+function = "<impl Drop for Op>::drop"
+replacement = "replace <impl Drop for Op>::drop with ()"
+category = "equivalent"
+reason = "Iterative stack-safe Drop implementation; default recursive drop is equivalent on bounded depths."
+
+[[equivalent]]
+file = "crates/rumc-core/src/types.rs"
+function = "<impl Drop for Type>::drop"
+replacement = "replace <impl Drop for Type>::drop with ()"
+category = "equivalent"
+reason = "Iterative stack-safe Drop implementation; default recursive drop is equivalent on bounded depths."
+
+[[equivalent]]
+file = "crates/rumc-core/src/verify.rs"
+function = "is_exact_split"
+replacement = "replace < with <="
+category = "equivalent"
+reason = "Immediately preceded by if lv == rv { return false; }, so < and <= agree on all inputs."

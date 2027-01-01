@@ -31,11 +31,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: "0.13.15"
+      - name: Build Lean checker
+        working-directory: lean
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/rum-elan.XXXXXX")"
+          curl -fsSL https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz -o "$tmp/elan.tar.gz"
+          printf '%s  %s\n' 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4 "$tmp/elan.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/elan.tar.gz" -C "$tmp" elan-init
+          export ELAN_HOME="$tmp/elan"
+          "$tmp/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          lake exe cache get
+          lake build rumlean
+          test -x .lake/build/bin/rumlean
       - name: Build extension and run SMT checks
         shell: bash
         run: |
           set -euo pipefail
-          uv sync --group dev --group test
+          uv sync --frozen --extra cpu --group dev --group test
           uv run --no-sync maturin develop --skip-install -j 8 -m crates/rumc-py/Cargo.toml
           uv run --no-sync python -m pytest -v -s --strict-markers -p no:cacheprovider tests/smt/test_agreement.py
           uv run --no-sync python tools/run_smt_mutants.py

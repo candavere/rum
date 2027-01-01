@@ -170,13 +170,7 @@ fn check(ok: bool, msg: impl Into<String>) -> Result<(), RumError> {
 }
 
 #[cfg(kani)]
-fn check(ok: bool, msg: &'static str) -> Result<(), RumError> {
-    if ok {
-        Ok(())
-    } else {
-        Err(RumError::lir_violation(msg))
-    }
-}
+use crate::kani_support::lir_check as check;
 
 fn is_ascii_letter(c: char) -> bool {
     c.is_ascii_alphabetic()
@@ -200,9 +194,9 @@ fn verify_spec(spec: &str, args: &[&[i64]], result: &[i64]) -> Result<(), RumErr
         check(rest.len() == axes.len(), "einsum axes")?;
         for (label, &length) in rest.chars().zip(axes.iter()) {
             check(is_ascii_letter(label), "einsum contracted dimensions")?;
-            let existing = *dims.entry(label).or_insert(length);
+            let existing = *dims.get_or_insert_with(label, || length);
             check(existing == length, "einsum contracted dimensions")?;
-            *counts.entry(label).or_insert(0) += 1;
+            *counts.get_or_insert_with(label, || 0) += 1;
         }
     }
     let Some(rhs_rest) = rhs.strip_prefix("...") else {
@@ -214,7 +208,7 @@ fn verify_spec(spec: &str, args: &[&[i64]], result: &[i64]) -> Result<(), RumErr
             return Err(RumError::lir_violation("einsum output"));
         };
         out_shape.push(d);
-        *counts.entry(c).or_insert(0) += 1;
+        *counts.get_or_insert_with(c, || 0) += 1;
     }
     check(out_shape == result, "einsum result shape")?;
     check(counts.values().all(|&n| n == 2), "unpaired tensor wires")?;
@@ -319,7 +313,7 @@ fn verify_lir_inner(layout: &Layout, check_hash: bool) -> Result<(), RumError> {
                     j >= 0 && j < ii,
                     crate::diag::diag_msg!("bad reference %{i}"),
                 )?;
-                *uses.entry(j).or_insert(0) += 1;
+                *uses.get_or_insert_with(j, || 0) += 1;
             }
             let refs: Vec<&Op> = op.args.iter().map(|&j| &plan[j as usize]).collect();
             let args: Vec<&[i64]> = refs.iter().map(|r| r.shape.as_slice()).collect();

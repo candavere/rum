@@ -29,15 +29,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: "0.13.15"
+      - name: Cache Lean build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: lean/.lake
+          key: lean-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json', 'lean/lakefile.lean') }}
       - name: Build Lean proofs and run checks
         shell: bash
         run: |
           set -euo pipefail
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           export PATH="$HOME/.elan/bin:$PATH"
+          (cd lean && lake exe cache get)
           (cd lean && lake build)
           python3 tools/check_statements.py
-          uv sync --group dev --group test
+          uv sync --frozen --extra cpu --group dev --group test
           uv run --no-sync maturin develop --skip-install -j 8 -m crates/rumc-py/Cargo.toml
           uv run --no-sync python tools/check_lean_diff.py
           bash tools/run_lean_mutants.sh

@@ -301,3 +301,100 @@ def test_cuda_certificate_round_trip():
     from test_certificates import check_frozen_round_trip_and_rejection
 
     check_frozen_round_trip_and_rejection("cuda")
+
+
+@pytest.mark.parametrize(
+    "device,dtype",
+    [
+        ("cpu", torch.float32),
+        ("cpu", torch.float64),
+        ("cuda", torch.float32),
+        ("cuda", torch.float64),
+        ("cuda", torch.float16),
+        ("cuda", torch.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("batch", [1, 3, 128])
+def test_device_dtype_matrix_against_cpu_f64(device, dtype, batch):
+    from tolerances import tolerance_for
+
+    rtol, atol = tolerance_for(dtype)
+    rows = torch.arange(batch, dtype=torch.int64)
+    p_f64 = ((rows % 5) + 1).to(torch.float64) / 8.0
+    q_f64 = ((rows % 7) + 1).to(torch.float64) / 10.0
+    b_f64 = torch.stack((p_f64, 1.0 - p_f64), dim=-1)
+    x_f64 = torch.stack((q_f64, 1.0 - q_f64), dim=-1)
+    n_f64 = torch.tensor([0.25, 0.5, 0.25], dtype=torch.float64).expand(batch, 3)
+
+    # Guard program reference on CPU float64.
+    ref_guard = rumc.compile(GUARD, device="cpu", dtype=torch.float64)
+    gold_guard = ref_guard(b_f64, x_f64)
+    mod_guard = rumc.compile(GUARD, device=device, dtype=dtype)
+    out_guard = mod_guard(b_f64.to(device=device, dtype=dtype), x_f64.to(device=device, dtype=dtype))
+    assert out_guard.device.type == device and out_guard.dtype == dtype
+    torch.testing.assert_close(out_guard.cpu().to(torch.float64), gold_guard, rtol=rtol, atol=atol)
+
+    # Nat iteration program reference on CPU float64.
+    ref_nat = rumc.compile(_NAT_STEP, device="cpu", dtype=torch.float64)
+    gold_nat = ref_nat(n_f64, x_f64)
+    mod_nat = rumc.compile(_NAT_STEP, device=device, dtype=dtype)
+    out_nat = mod_nat(n_f64.to(device=device, dtype=dtype), x_f64.to(device=device, dtype=dtype))
+    assert out_nat.device.type == device and out_nat.dtype == dtype
+    torch.testing.assert_close(out_nat.cpu().to(torch.float64), gold_nat, rtol=rtol, atol=atol)
+
+    # Linked program reference on CPU float64.
+    vx_f64 = torch.linspace(-1.0, 1.0, batch * 4, dtype=torch.float64).reshape(batch, 4)
+    with torch.no_grad():
+        weight = torch.tensor(
+            [
+                [0.5, -0.25, 0.125, 0.0],
+                [0.25, 0.5, -0.125, 0.25],
+                [0.0, 0.25, 0.5, -0.25],
+                [-0.125, 0.0, 0.25, 0.5],
+            ],
+            dtype=torch.float64,
+        )
+        ref_hole = torch.nn.Linear(4, 4, bias=False, dtype=torch.float64)
+        ref_hole.weight.copy_(weight)
+        ref_link = rumc.link(_LINKED_ITER, {"h": ref_hole}, device="cpu", dtype=torch.float64).eval()
+        gold_link = ref_link(n_f64, vx_f64)
+
+        hole = torch.nn.Linear(4, 4, bias=False, dtype=dtype)
+        hole.weight.copy_(weight.to(dtype))
+        mod_link = rumc.link(_LINKED_ITER, {"h": hole}, device=device, dtype=dtype).eval()
+        out_link = mod_link(
+            n_f64.to(device=device, dtype=dtype), vx_f64.to(device=device, dtype=dtype)
+        )
+        assert out_link.device.type == device and out_link.dtype == dtype
+        torch.testing.assert_close(
+            out_link.cpu().to(torch.float64), gold_link, rtol=rtol, atol=atol
+        )
+
+
+def test_cuda_check_compile_and_breaking_hole(request):
+    from rumc.diagnostics import check_compile
+
+    request.addfinalizer(torch._dynamo.reset)
+    torch._dynamo.reset()
+
+    check_compile(rumc.compile(TRACE, device="cuda"))
+    check_compile(rumc.compile(GUARD, device="cuda"))
+    for kind in ("linear", "mlp", "conv"):
+        hole = _traceable_hole(kind)
+        model = rumc.link(_LINKED_ITER, {"h": hole}, device="cuda").eval()
+        for length in (1, 3, 7):
+            count = torch.arange(1, length + 1, device="cuda", dtype=torch.float32).expand(2, -1)
+            count = count / count.sum(-1, keepdim=True)
+            x = torch.linspace(0.0, 1.0, 8, device="cuda").reshape(2, 4)
+            check_compile(model, count, x)
+
+    class BreakingHole(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            torch._dynamo.graph_break()
+            return x
+
+    broken = rumc.link(_LINKED_ITER, {"h": BreakingHole()}, device="cuda").eval()
+    with pytest.raises(rumc.RumLinkError) as exc:
+        check_compile(broken)
+    assert exc.value.code == "R0704"
+    assert "hole h" in exc.value.message

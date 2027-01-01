@@ -220,3 +220,27 @@ def test_graph_capture(src):
     ref = mod(*args)
     assert torch.equal(torch.compile(mod, backend="eager", fullgraph=True)(*args), ref)
     assert torch.equal(torch.export.export(mod, args).module()(*args), ref)
+
+
+def test_unsupported_device_names_supported_set():
+    for dev in ("meta", "mps", "xpu"):
+        with pytest.raises(rumc.RumDeviceError) as exc:
+            rumc.compile(IDENTITY, device=dev)
+        err = exc.value
+        assert err.code == "R0702"
+        assert dev in err.message
+        assert "(cpu, cuda)" in err.message
+        assert err.hint
+
+    mod = rumc.compile(IDENTITY)
+    with pytest.raises(rumc.RumDeviceError) as exc2:
+        mod.to(device="meta")
+    assert exc2.value.code == "R0702"
+    assert "meta" in exc2.value.message
+    assert "(cpu, cuda)" in exc2.value.message
+
+    with pytest.raises(rumc.RumDeviceError) as exc3:
+        mod(torch.ones(2, device="meta"))
+    assert exc3.value.code == "R0702"
+    assert "meta" in exc3.value.message
+    assert "(cpu, cuda)" in exc3.value.message

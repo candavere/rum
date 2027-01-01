@@ -1,8 +1,6 @@
 # Lean model of the strict core fragment
 
-This directory holds the Lean 4 model of the strict, hole-free core fragment
-of the language. It is developer-side only: Lean is not a runtime dependency
-and is not packaged with the library.
+Install Lean separately to check the proofs.
 
 ## Toolchain
 

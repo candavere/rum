@@ -3,7 +3,7 @@
 
 Generates the exhaustive size-7 corpus over two top-level binders (a, b) with
 types in {Bool, Nat, Bool -> Bool} and fresh inner binders in scope inside
-`fun` and `iter` step bodies, plus the golden corpus, four audit rejections,
+`fun` and `iter` step bodies, plus the golden corpus, four invalid programs,
 and four Nat controls past 10. Compares `rumlean --batch` against `rumc`.
 """
 
@@ -15,7 +15,7 @@ import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
@@ -23,15 +23,29 @@ sys.path.insert(0, str(ROOT / "python"))
 import rumc
 import torch
 from rumc.errors import RumError
-from rumc.evaluate import VFalse, VNat, VTrue
+from rumc.evaluate import Value, VClosure, VFalse, VNat, VTrue
 from rumc.frontend import Type
 
-B: tuple[str] = ("Bool",)
-N: tuple[str] = ("Nat",)
-F_BB: tuple[str, tuple[str], tuple[str]] = ("Fun", B, B)
-U: list[Any] = [B, N, F_BB]
-RUM_TYPE: dict[Any, str] = {B: "Bool", N: "Nat", F_BB: "Bool -> Bool"}
-FRESH_NAMES = ("c", "d", "e", "f", "g")
+OracleType: TypeAlias = (
+    tuple[Literal["Bool", "Nat"]]
+    | tuple[Literal["Fun"], "OracleType", "OracleType"]
+)
+Expr: TypeAlias = (
+    tuple[Literal["true", "false", "zero"]]
+    | tuple[Literal["var"], str]
+    | tuple[Literal["succ"], "Expr"]
+    | tuple[Literal["fun"], str, OracleType, "Expr"]
+    | tuple[Literal["app"], "Expr", "Expr"]
+    | tuple[Literal["if"], "Expr", "Expr", "Expr"]
+    | tuple[Literal["iter"], "Expr", "Expr", str, "Expr"]
+)
+
+B: OracleType = ("Bool",)
+N: OracleType = ("Nat",)
+F_BB: OracleType = ("Fun", B, B)
+U: tuple[OracleType, ...] = (B, N, F_BB)
+RUM_TYPE: dict[OracleType, str] = {B: "Bool", N: "Nat", F_BB: "Bool -> Bool"}
+FRESH_NAMES = ("c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "p")
 GOLDEN = ("closed.rum", "identity.rum", "guard.rum", "apply.rum", "add.rum", "parity.rum")
 
 
@@ -39,23 +53,22 @@ class _TypeErr(Exception):
     pass
 
 
-def _infer(e: Any, delta: dict[str, Any]) -> tuple[Any, set[str]]:
-    k = e[0]
-    if k in ("true", "false"):
+def _infer(e: Expr, delta: dict[str, OracleType]) -> tuple[OracleType, set[str]]:
+    if e[0] in ("true", "false"):
         return B, set()
-    if k == "zero":
+    if e[0] == "zero":
         return N, set()
-    if k == "succ":
+    if e[0] == "succ":
         t, u = _infer(e[1], delta)
         if t != N:
             raise _TypeErr("succ of non-Nat")
         return N, u
-    if k == "var":
+    if e[0] == "var":
         x = e[1]
         if x in delta:
             return delta[x], {x}
         raise _TypeErr("unbound " + x)
-    if k == "fun":
+    if e[0] == "fun":
         _, x, t1, body = e
         if x in delta:
             raise _TypeErr("shadowing " + x)
@@ -63,7 +76,7 @@ def _infer(e: Any, delta: dict[str, Any]) -> tuple[Any, set[str]]:
         if x not in u:
             raise _TypeErr("unused " + x)
         return ("Fun", t1, t2), u - {x}
-    if k == "app":
+    if e[0] == "app":
         tf, u1 = _infer(e[1], delta)
         ta, u2 = _infer(e[2], delta)
         if tf[0] != "Fun" or tf[1] != ta:
@@ -71,7 +84,7 @@ def _infer(e: Any, delta: dict[str, Any]) -> tuple[Any, set[str]]:
         if u1 & u2:
             raise _TypeErr("used twice")
         return tf[2], u1 | u2
-    if k == "if":
+    if e[0] == "if":
         tc, u1 = _infer(e[1], delta)
         t2, u2 = _infer(e[2], delta)
         t3, u3 = _infer(e[3], delta)
@@ -80,7 +93,7 @@ def _infer(e: Any, delta: dict[str, Any]) -> tuple[Any, set[str]]:
         if u1 & (u2 | u3) or u2 != u3:
             raise _TypeErr("conditional linearity")
         return t2, u1 | u2
-    if k == "iter":
+    if e[0] == "iter":
         _, n, z, y, s = e
         tn, un = _infer(n, delta)
         tz, uz = _infer(z, delta)
@@ -90,16 +103,19 @@ def _infer(e: Any, delta: dict[str, Any]) -> tuple[Any, set[str]]:
         if us != {y} or ts != tz:
             raise _TypeErr("iteration body")
         return tz, un | uz
-    raise ValueError(k)
+    raise ValueError(e[0])
 
 
 def _bodies_exact(
     size: int, vars_in_scope: tuple[str, ...], depth: int
-) -> Iterator[tuple[Any, str]]:
+) -> Iterator[tuple[Expr, str]]:
     if size <= 0:
         return
     if size == 1:
-        for e, s in ((("true",), "true"), (("false",), "false"), (("zero",), "zero")):
+        leaves: tuple[tuple[Expr, str], ...] = (
+            (("true",), "true"), (("false",), "false"), (("zero",), "zero")
+        )
+        for e, s in leaves:
             yield e, s
         for v in vars_in_scope:
             yield ("var", v), v
@@ -135,7 +151,7 @@ def _bodies_exact(
                         )
 
 
-def _basis_values(ty: Type) -> list[Any]:
+def _basis_values(ty: Type) -> list[Value]:
     if ty == rumc.BOOL:
         return [VTrue(), VFalse()]
     if ty == rumc.NAT:
@@ -158,14 +174,14 @@ def _arg_types(ty: Type) -> tuple[list[Type], Type]:
     return out, ty
 
 
-def _basis_assignments(types: list[Type]) -> list[tuple[Any, ...]]:
-    out: list[tuple[Any, ...]] = [()]
+def _basis_assignments(types: list[Type]) -> list[tuple[Value, ...]]:
+    out: list[tuple[Value, ...]] = [()]
     for ty in types:
         out = [(*a, v) for a in out for v in _basis_values(ty)]
     return out
 
 
-def _val_str(v: Any) -> str:
+def _val_str(v: Value) -> str:
     if isinstance(v, VTrue):
         return "VTrue()"
     if isinstance(v, VFalse):
@@ -175,10 +191,15 @@ def _val_str(v: Any) -> str:
     return "VClosure"
 
 
-def _vec_str(v: Any, ty: Type) -> str:
+if TYPE_CHECKING:
+    class _FlatFloatTensor(Protocol):
+        def tolist(self) -> list[float]: ...
+
+
+def _vec_str(v: Value, ty: Type) -> str:
     try:
         t = rumc.encode(v, ty, device="cpu", dtype=torch.float64)
-        vals = [round(x) for x in t.flatten().tolist()]
+        vals = [round(x) for x in cast("_FlatFloatTensor", t.flatten()).tolist()]
         return "[" + ",".join(str(x) for x in vals) + "]"
     except RumError:
         return "NA"
@@ -194,8 +215,10 @@ def _python_oracle(src: str) -> str:
     checks: list[str] = []
     for assignment in _basis_assignments(args):
         try:
-            v: Any = fn
+            v = fn
             for a in assignment:
+                if not isinstance(v, VClosure):
+                    raise TypeError("cannot apply a non-function value")
                 v = v(a)
             checks.append(f"{_val_str(v)}:{_vec_str(v, res_ty)}")
         except (RumError, TypeError, ValueError, RuntimeError):
@@ -213,7 +236,7 @@ def _build_corpus() -> list[tuple[str, str]]:
         src = " ".join((ROOT / "examples" / name).read_text(encoding="utf-8").split())
         cases.append((f"golden:{name}", src))
 
-    all_bodies: list[tuple[Any, str]] = []
+    all_bodies: list[tuple[Expr, str]] = []
     for s in range(1, 6):
         all_bodies.extend(_bodies_exact(s, ("a", "b"), 0))
     idx = 0
@@ -236,7 +259,7 @@ def _build_corpus() -> list[tuple[str, str]]:
                 )
                 cases.append((f"enum:{idx}:{expect}", src))
 
-    audit = {
+    invalid = {
         "iter_capture": (
             "def bad : Nat -> Bool -> Bool = "
             "fun n: Nat. fun z: Bool. iter n { zero => z ; succ y => z }"
@@ -248,8 +271,8 @@ def _build_corpus() -> list[tuple[str, str]]:
             "fun c: Bool -> Bool. fun x: Bool. if (if (c x) then x else x) then x else x"
         ),
     }
-    for name, src in audit.items():
-        cases.append((f"audit:{name}", src))
+    for name, src in invalid.items():
+        cases.append((f"invalid:{name}", src))
 
     for n in (11, 12, 15, 20):
         steps = "succ " * n + "zero"

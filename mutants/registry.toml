@@ -2,226 +2,1070 @@
 id = "batch"
 killed_by = "tests/test_oracles.py::test_batch_agreement"
 target = "python/rumc/_materialize.py"
-patch = "batch.patch"
 description = "Use a fixed batch of four"
+
+[[mutant.replacements]]
+before = '''
+            return values[op.args[0]].clone()
+'''
+after = '''
+            return values[op.args[0]].reshape(-1, 2)[:1].expand(4, 2)
+'''
 
 [[mutant]]
 id = "bias"
 killed_by = "tests/test_oracles.py::test_linearity_zero"
 target = "python/rumc/_materialize.py"
-patch = "bias.patch"
 description = "Introduce a nonzero offset in a linear map"
+
+[[mutant.replacements]]
+before = '''
+            return values[op.args[0]].clone()
+'''
+after = '''
+            return values[op.args[0]].clone() + 1.0
+'''
 
 [[mutant]]
 id = "precision"
 killed_by = "tests/test_oracles.py::test_gradient_precision"
 target = "python/rumc/_materialize.py"
-patch = "precision.patch"
 description = "Downcast the output to float32"
+
+[[mutant.replacements]]
+before = '''
+            return values[op.args[0]].clone()
+'''
+after = '''
+            return values[op.args[0]].clone().float()
+'''
 
 [[mutant]]
 id = "if-swap"
 killed_by = "tests/test_conditional_properties.py::test_generated_conditional_properties"
 target = "python/rumc/_materialize.py"
-patch = "if-swap.patch"
 description = "Swap then and else graphs"
+
+[[mutant.replacements]]
+before = '''
+            then_value, else_value = values[op.args[1]], values[op.args[2]]
+'''
+after = '''
+            else_value, then_value = values[op.args[1]], values[op.args[2]]
+'''
 
 [[mutant]]
 id = "if-detach"
 killed_by = "tests/test_regions.py::test_soft_selector_jacobian"
 target = "python/rumc/_materialize.py"
-patch = "if-detach.patch"
 description = "Detach the conditional selector"
+
+[[mutant.replacements]]
+before = '''
+            selector = values[op.args[0]]
+'''
+after = '''
+            selector = values[op.args[0]].detach()
+'''
 
 [[mutant]]
 id = "if-precision"
 killed_by = "tests/test_conditional_properties.py::test_generated_conditional_properties"
 target = "python/rumc/_materialize.py"
-patch = "if-precision.patch"
 description = "Downcast the conditional coefficients to float32"
+
+[[mutant.replacements]]
+before = '''
+            selector = values[op.args[0]]
+'''
+after = '''
+            selector = values[op.args[0]].float()
+'''
 
 [[mutant]]
 id = "succ-truncates"
 killed_by = "tests/test_naturals_runtime.py::test_shift_full_support"
 target = "python/rumc/_materialize.py"
-patch = "succ-truncates.patch"
 description = "Drop the final coordinate after successor shifts the input"
+
+[[mutant.replacements]]
+before = '''
+            result = torch.nn.functional.pad(operand, (1, 0))
+'''
+after = '''
+            result = torch.nn.functional.pad(operand, (1, 0))[..., :-1]
+'''
 
 [[mutant]]
 id = "iter-omits-zero"
 killed_by = "tests/test_naturals_runtime.py::test_iteration_zero_term"
 target = "python/rumc/_materialize.py"
-patch = "iter-omits-zero.patch"
 description = "Start the iteration sum at k=1 and omit the zeroth term"
+
+[[mutant.replacements]]
+before = '''
+                total = count[..., 0].reshape(axes) * state
+'''
+after = '''
+                total = count[..., 0].reshape(axes) * state * 0
+'''
 
 [[mutant]]
 id = "nat-add-unpadded"
 killed_by = "tests/test_naturals_runtime.py::test_shift_region_padding"
 target = "python/rumc/_materialize.py"
-patch = "nat-add-unpadded.patch"
 description = "Add only the overlapping support instead of padding the shorter Nat"
+
+[[mutant.replacements]]
+before = '''
+    common = max(a.shape[-1], b.shape[-1])
+    return torch.nn.functional.pad(
+        a, (0, common - a.shape[-1])
+    ) + torch.nn.functional.pad(b, (0, common - b.shape[-1]))
+'''
+after = '''
+    common = min(a.shape[-1], b.shape[-1])
+    return a[..., :common] + b[..., :common]
+'''
 
 [[mutant]]
 id = "nat-decode-first-ten"
 killed_by = "tests/test_naturals_runtime.py::test_nat_full_decoder"
 target = "python/rumc/_encode.py"
-patch = "nat-decode-first-ten.patch"
 description = "Decode the index using only the first ten coordinates"
+
+[[mutant.replacements]]
+before = '''
+        return VNat(int(candidates.to(torch.int64).argmax().item()))
+'''
+after = '''
+        return VNat(int(candidates[:10].to(torch.int64).argmax().item()))
+'''
 
 [[mutant]]
 id = "iter-detaches-state"
 killed_by = "tests/test_naturals_runtime.py::test_iteration_state_gradients"
 target = "python/rumc/_materialize.py"
-patch = "iter-detaches-state.patch"
 description = "Detach each nonzero iteration state from its weighted term"
+
+[[mutant.replacements]]
+before = '''
+            term = count[..., k].reshape(axes) * state
+'''
+after = '''
+            term = count[..., k].reshape(axes) * state.detach()
+'''
 
 [[mutant]]
 id = "hole-unchecked"
 killed_by = "tests/test_link_oracles.py::test_determinism_probe_required"
 target = "python/rumc/linker.py"
-patch = "hole-unchecked.patch"
 description = "Bind an external module without checking its eval behavior"
+
+[[mutant.replacements]]
+before = '''
+            _probe(spec, hole, compiled.target, compiled.max_nat_support)
+'''
+after = '''
+            pass
+'''
 
 [[mutant]]
 id = "mode-partial"
 killed_by = "tests/test_link_runtime_modes.py::test_switch_failure_after_first_weight_preserves_module_and_generator"
 target = "python/rumc/module.py"
-patch = "mode-partial.patch"
 description = "Register the first new parameter before the remaining allocations succeed"
+
+[[mutant.replacements]]
+before = '''
+        parameters = self._parameters.copy()
+'''
+after = '''
+        parameters = self._parameters
+'''
 
 [[mutant]]
 id = "mode-global-draw"
 killed_by = "tests/test_link_runtime_modes.py::test_explicit_local_rng_no_global_draw"
 target = "python/rumc/module.py"
-patch = "mode-global-draw.patch"
 description = "Draw type-only values from the global generator"
+
+[[mutant.replacements]]
+before = '''
+                        ref.shape, device="cpu", dtype=torch.float64, generator=rng
+'''
+after = '''
+                        ref.shape, device="cpu", dtype=torch.float64
+'''
 
 [[mutant]]
 id = "hole-empty-nat"
 killed_by = "tests/test_link_runtime.py::test_nat_shapes_softmax_and_empty_batches"
 target = "python/rumc/_materialize.py"
-patch = "hole-empty-nat.patch"
 description = "Discard natural support when the batch is empty"
+
+[[mutant.replacements]]
+before = '''
+    return out.reshape(batch + ((out.shape[-1],) if shape == (-1,) else shape))
+'''
+after = '''
+    return out.reshape(batch + ((0 if n == 0 else out.shape[-1],) if shape == (-1,) else shape))
+'''
 
 [[mutant]]
 id = "hole-no-softmax"
 killed_by = "tests/test_link_runtime.py::test_nat_shapes_softmax_and_empty_batches"
 target = "python/rumc/_materialize.py"
-patch = "hole-no-softmax.patch"
 description = "Leave Boolean and natural coordinates unnormalized when softmax was requested"
+
+[[mutant.replacements]]
+before = '''
+    if binding.normalize:
+'''
+after = '''
+    if False:
+'''
 
 [[mutant]]
 id = "hole-toggle"
 killed_by = "tests/test_link_runtime.py::test_toggle_state_rejected_even_when_two_calls_cancel"
 target = "python/rumc/linker.py"
-patch = "hole-toggle.patch"
 description = "Inspect eval state only after the second call"
+
+[[mutant.replacements]]
+before = '''
+            first = run().clone()
+'''
+after = '''
+            first = candidate(x.clone()).clone()
+'''
 
 [[mutant]]
 id = "hole-probe-budget"
 killed_by = "tests/test_link_runtime.py::test_link_probe_width_is_bounded_independently_of_nat"
 target = "python/rumc/linker.py"
-patch = "hole-probe-budget.patch"
 description = "Allocate the external shape probe without checking the feature budget"
+
+[[mutant.replacements]]
+before = '''
+                if ty.kind != "Nat" and width > compiled.max_dense_elems:
+'''
+after = '''
+                if False:
+'''
 
 [[mutant]]
 id = "hole-closure-order"
 killed_by = "tests/test_link_oracles.py::test_bound_closure_columns_and_captured_extern"
 target = "python/rumc/_encode.py"
-patch = "hole-closure-order.patch"
 description = "Reverse the Boolean basis for a closure with an external binding"
+
+[[mutant.replacements]]
+before = '''
+            arg = VTrue() if i == 0 else VFalse()
+'''
+after = '''
+            arg = VFalse() if i == 0 else VTrue()
+'''
 
 [[mutant]]
 id = "trainable-random-start"
 killed_by = "tests/test_link_runtime_modes.py::test_type_only_to_trainable_uses_compiled_weights"
 target = "python/rumc/module.py"
-patch = "trainable-random-start.patch"
 description = "Initialize trainable weights from the randomized control"
+
+[[mutant.replacements]]
+before = '''
+        if mode == "trainable":
+'''
+after = '''
+        if False:
+'''
 
 [[mutant]]
 id = "hole-container-state"
 killed_by = "tests/test_link_runtime.py::test_nested_state_update_rejected_without_mutating_caller"
 target = "python/rumc/linker.py"
-patch = "hole-container-state.patch"
 description = "Ignore state stored in Python containers"
+
+[[mutant.replacements]]
+before = '''
+        if kind in (list, tuple, dict, set, frozenset):
+'''
+after = '''
+        if False:
+'''
 
 [[mutant]]
 id = "shared-inplace"
 killed_by = "tests/test_linker_state.py::test_private_edit_and_load_leave_frozen_peer_unchanged"
 target = "python/rumc/module.py"
-patch = "shared-inplace.patch"
 description = "Share a compiled tensor with a trainable parameter"
+
+[[mutant.replacements]]
+before = '''
+                parameters[name] = nn.Parameter(plan.constants[name].detach().clone())
+'''
+after = '''
+                parameters[name] = nn.Parameter(plan.constants[name].detach())
+'''
 
 [[mutant]]
 id = "shared-load-write"
 killed_by = "tests/test_linker_state.py::test_private_edit_and_load_leave_frozen_peer_unchanged"
 target = "python/rumc/module.py"
-patch = "shared-load-write.patch"
 description = "Write saved values through frozen shared storage"
+
+[[mutant.replacements]]
+before = '''
+                incoming = state_dict[prefix + name]
+'''
+after = '''
+                incoming = state_dict[prefix + name]
+                getattr(self, name).copy_(incoming)
+'''
 
 [[mutant]]
 id = "shared-half-switch"
 killed_by = "tests/test_linker_state.py::test_refreeze_reservation_rollback"
 target = "python/rumc/module.py"
-patch = "shared-half-switch.patch"
 description = "Publish the frozen mode before all acquisitions succeed"
+
+[[mutant.replacements]]
+before = '''
+        if mode == "frozen":
+'''
+after = '''
+        if mode == "frozen":
+            self._mode = mode
+'''
 
 [[mutant]]
 id = "shared-early-free"
 killed_by = "tests/test_linker_state.py::test_new_link_after_release_reuses_live_peer_buffers"
 target = "python/rumc/_store.py"
-patch = "shared-early-free.patch"
 description = "Evict a buffer after one holder leaves"
+
+[[mutant.replacements]]
+before = '''
+                self._holders.pop(owner, None)
+
+'''
+after = '''
+                for key in self._holders.pop(owner, frozenset()):
+                    self._cache.pop(key, None)
+
+'''
 
 [[mutant]]
 id = "shared-load-compiled"
 killed_by = "tests/test_linker_state.py::test_private_edit_and_load_leave_frozen_peer_unchanged"
 target = "python/rumc/module.py"
-patch = "shared-load-compiled.patch"
 description = "Restore compiled values instead of saved private values"
+
+[[mutant.replacements]]
+before = '''
+                replacements.append((current, weight.detach().to(current, copy=True)))
+'''
+after = '''
+                fresh_weight = materialize(self._layout, device=current.device, dtype=current.dtype, store=BufferStore()).constants[name]
+                replacements.append((current, fresh_weight))
+'''
 
 [[mutant]]
 id = "shared-publish-mode-first"
 killed_by = "tests/test_linker_state.py::test_refreeze_publication_failure_restores_parameters_and_holders[False]"
 target = "python/rumc/module.py"
-patch = "shared-publish-mode-first.patch"
 description = "Publish the module before the store binding"
+
+[[mutant.replacements]]
+before = '''
+                publish(self)
+                self._buffers = buffers
+                self._parameters = parameters
+                self._mode = mode
+'''
+after = '''
+                self._buffers = buffers
+                self._parameters = parameters
+                self._mode = mode
+                publish(self)
+'''
 
 [[mutant]]
 id = "shared-leak-failed-binding"
 killed_by = "tests/test_linker_state.py::test_refreeze_publication_failure_restores_parameters_and_holders[True]"
 target = "python/rumc/_store.py"
-patch = "shared-leak-failed-binding.patch"
 description = "Retain the failed holder binding"
+
+[[mutant.replacements]]
+before = '''
+                if previous is None:
+                    self._holders.pop(owner, None)
+                else:
+                    self._holders[owner] = previous
+'''
+after = ""
 
 [[mutant]]
 id = "linked-skip-hole-preflight"
 killed_by = "tests/test_linker_state.py::test_bad_linked_hole_load_does_not_change_compiled_state[True]"
 target = "python/rumc/linker.py"
-patch = "linked-skip-hole-preflight.patch"
 description = "Skip ordinary holes preflight before compiled state load"
+
+[[mutant.replacements]]
+before = '''
+        self._preflight_holes(
+            state_dict,
+            prefix,
+            strict=False,
+            copy_check=not local_metadata.get("assign_to_params_buffers", False),
+        )
+'''
+after = '''
+        pass
+'''
 
 [[mutant]]
 id = "shared-release-mode-first"
 killed_by = "tests/test_linker_state.py::test_private_switch_release_failure_preserves_frozen_state"
 target = "python/rumc/module.py"
-patch = "shared-release-mode-first.patch"
 description = "Publish private state and advance RNG before releasing shared ownership"
+
+[[mutant.replacements]]
+before = '''
+        self._store.replace_binding(self, frozenset())
+'''
+after = ""
+
+[[mutant.replacements]]
+before = '''
+        self._mode = mode
+
+'''
+after = '''
+        self._mode = mode
+        self._store.replace_binding(self, frozenset())
+
+'''
 
 [[mutant]]
 id = "certificate-skip-frozen-compare"
-target = "python/rumc/module.py"
-patch = "certificate-skip-frozen-compare.patch"
 killed_by = "tests/test_certificates.py::test_frozen_round_trip_and_rejection"
+target = "python/rumc/module.py"
+description = "Skip comparison against the compiled frozen tensor"
+
+[[mutant.replacements]]
+before = '''
+                    or not torch.equal(ref, incoming.to(ref.device))
+'''
+after = ""
 
 [[mutant]]
 id = "certificate-extern-scope"
-target = "python/rumc/module.py"
-patch = "certificate-extern-scope.patch"
 killed_by = "tests/test_certificates.py::test_proof_and_export"
+target = "python/rumc/module.py"
+description = "Claim paper theorem scope even when externs exist"
+
+[[mutant.replacements]]
+before = '''
+            "scope": "beyond_paper_theorems" if externs else "paper_theorem",
+'''
+after = '''
+            "scope": "paper_theorem",
+'''
 
 [[mutant]]
 id = "certificate-skip-migration-compare"
-target = "python/rumc/module.py"
-patch = "certificate-skip-migration-compare.patch"
 killed_by = "tests/test_certificates.py::test_trainable_ir_migration_checks_before_writing"
+target = "python/rumc/module.py"
+description = "Skip comparison for a trainable layout-version migration"
+
+[[mutant.replacements]]
+before = '''
+        if self._mode == "frozen" or version != self._layout.version:
+'''
+after = '''
+        if self._mode == "frozen":
+'''
+
+[[mutant]]
+id = "to-dense-diagnostic"
+killed_by = "tests/test_budgets.py::test_r0402_to_dense_diagnostic_and_no_materialization"
+target = "python/rumc/module.py"
+description = "Omit largest buffer and type from to_dense R0402 diagnostic"
+
+[[mutant.replacements]]
+before = '''
+                f"dense tensor needs {size} elements, budget {self._budget}; "
+                f"largest buffer {largest_name} ({largest_elems} elems), type {ty_desc}",
+'''
+after = '''
+                f"dense tensor needs {size} elements, budget {self._budget}",
+'''
+
+[[mutant]]
+id = "device-supported-set"
+killed_by = "tests/test_runtime.py::test_unsupported_device_names_supported_set"
+target = "python/rumc/_materialize.py"
+description = "Omit (cpu, cuda) supported set from unsupported device R0702 diagnostic"
+
+[[mutant.replacements]]
+before = '''
+            f"unsupported device {device}; supported devices: (cpu, cuda)",
+            "Use a device in (cpu, cuda) with CPU float32/float64 or CUDA float16/bfloat16/float32/float64.",
+'''
+after = '''
+            f"unsupported device {device}",
+            "Use a supported device.",
+'''
+
+[[mutant]]
+id = "check-compile-hole-name"
+killed_by = "tests/test_budgets.py::test_check_compile_names_breaking_hole"
+target = "python/rumc/diagnostics.py"
+description = "Skip per-hole fullgraph isolation in check_compile"
+
+[[mutant.replacements]]
+before = '''
+    if isinstance(candidate, LinkedModule):
+'''
+after = '''
+    if False and isinstance(candidate, LinkedModule):
+'''
+
+[[mutant]]
+id = "direct-if-no-clone"
+killed_by = "tests/test_budgets.py::test_direct_if_aliasing_and_autograd"
+target = "python/rumc/linker.py"
+description = "Pass uncloned input to hole in direct-if fast path"
+
+[[mutant.replacements]]
+before = '''
+        hole_out = self.holes[plan.hole_name](h_in.clone())
+'''
+after = '''
+        hole_out = self.holes[plan.hole_name](h_in)
+'''
+
+[[mutant]]
+id = "check-wrong-operation"
+killed_by = "tests/test_verify_mutants.py::test_exemption_selects_only_its_operation"
+target = "tools/verify_mutants.py"
+description = "Select the surviving operation instead of the justified one"
+
+[[mutant.replacements]]
+before = '''
+            if source not in original:
+'''
+after = '''
+            if name not in missed:
+'''
+
+[[mutant]]
+id = "check-ambiguous-operation"
+killed_by = "tests/test_verify_mutants.py::test_ambiguous_exemption"
+target = "tools/verify_mutants.py"
+description = "Allow a single rule to cover multiple locations"
+
+[[mutant.replacements]]
+before = '''
+        if len(candidates) > 1:
+'''
+after = '''
+        if len(candidates) > 999:
+'''
+
+[[mutant]]
+id = "check-missing-mutation-file"
+killed_by = "tests/test_verify_mutants.py::test_incomplete_inventory"
+target = "tools/verify_mutants.py"
+description = "Treat a missing list as empty"
+
+[[mutant.replacements]]
+before = '''
+        lines = (out / f"{key}.txt").read_text().splitlines()
+'''
+after = '''
+        lines = (out / f"{key}.txt").read_text().splitlines() if (out / f"{key}.txt").exists() else []
+'''
+
+[[mutant]]
+id = "check-unfinished-mutations"
+killed_by = "tests/test_verify_mutants.py::test_interrupted_run"
+target = "tools/verify_mutants.py"
+description = "Accept results with no completion timestamp"
+
+[[mutant.replacements]]
+before = '''
+        not report["end_time"]
+'''
+after = '''
+        False
+'''
+
+[[mutant]]
+id = "check-swapped-mutation-sites"
+killed_by = "tests/test_verify_mutants.py::test_swapped_results"
+target = "tools/verify_mutants.py"
+description = "Compare result counts without checking locations"
+
+[[mutant.replacements]]
+before = '''
+        if len(names) != report[key] or len(lines) != len(names) or set(lines) != names:
+'''
+after = '''
+        if len(names) != report[key] or len(lines) != len(names):
+'''
+
+[[mutant]]
+id = "check-failed-mutation-base"
+killed_by = "tests/test_verify_mutants.py::test_failed_baseline"
+target = "tools/verify_mutants.py"
+description = "Accept a failed baseline"
+
+[[mutant.replacements]]
+before = '''
+    if baseline != ["Success"] or remaining:
+'''
+after = '''
+    if remaining:
+'''
+
+[[mutant]]
+id = "check-unknown-exemption"
+killed_by = "tests/test_verify_mutants.py::test_unknown_category"
+target = "tools/verify_mutants.py"
+description = "Accept any exemption category"
+
+[[mutant.replacements]]
+before = '''
+        if item["category"] != "equivalent":
+'''
+after = '''
+        if not item["category"]:
+'''
+
+[[mutant]]
+id = "check-weekly-equivalent"
+killed_by = "tests/test_verify_mutants.py::test_weekly_exit"
+target = "tools/run_weekly.sh"
+description = "Reject a run with only justified misses"
+
+[[mutant.replacements]]
+before = '''
+if (( mutants_rc == 2 && LAST_RC == 0 )); then
+'''
+after = '''
+if false; then
+'''
+
+[[mutant]]
+id = "check-weekly-prior"
+killed_by = "tests/test_verify_mutants.py::test_weekly_exit"
+target = "tools/run_weekly.sh"
+description = "Clear an earlier failure when all misses have reasons"
+
+[[mutant.replacements]]
+before = '''
+  OVERALL_RC=$prior_rc
+'''
+after = '''
+  OVERALL_RC=0
+'''
+
+[[mutant]]
+id = "check-weekly-stale"
+killed_by = "tests/test_verify_mutants.py::test_weekly_exit"
+target = "tools/run_weekly.sh"
+description = "Reuse old outcomes when the tool writes nothing"
+
+[[mutant.replacements]]
+before = '''
+mutants_dir="$(mktemp -d "$ROOT/results/cargo-mutants/run.XXXXXXXX")"
+'''
+after = '''
+mutants_dir="$ROOT/results/cargo-mutants"
+'''
+
+[[mutant]]
+id = "check-false-kill"
+killed_by = "tests/test_verify_mutants.py::test_false_kill"
+target = "tools/verify_mutants.py"
+description = "Accept a kill despite successful tests"
+
+[[mutant.replacements]]
+before = '''
+        if row["summary"] != "Timeout":
+'''
+after = '''
+        if row["summary"] not in ("Timeout", "CaughtMutant"):
+'''
+
+[[mutant]]
+id = "bench-check-mandatory-misses"
+killed_by = "tests/test_benchmarks.py::test_check_requires_cuda_benchmarks"
+target = "benches/run_benches.py"
+description = "Report mandatory CUDA benchmark failures as success"
+
+[[mutant.replacements]]
+before = '''
+    met = {row["id"] for row in results if row["status"] == "MET"}
+    return int(args.mode == "check" and not {"P4", "P5"} <= met)
+'''
+after = '''
+    return 0
+'''
+
+[[mutant]]
+id = "check-crash-kill"
+killed_by = "tests/test_verify_mutants.py::test_caught_requires_completed_named_log"
+target = "tools/verify_mutants.py"
+description = "Accept an abnormal test exit without a completed failed-test log"
+
+[[mutant.replacements]]
+before = '''
+                verify_caught_log(out, row["scenario"]["Mutant"]["name"], row["log_path"])
+'''
+after = '''
+                pass
+'''
+
+[[mutant]]
+id = "check-unviable-infrastructure"
+killed_by = "tests/test_verify_mutants.py::test_unviable_requires_compiler_rejection"
+target = "tools/verify_mutants.py"
+description = "Accept a build failure without an attributable compiler rejection"
+
+[[mutant.replacements]]
+before = '''
+                verify_unviable_log(out, row["scenario"]["Mutant"]["name"], row["log_path"])
+'''
+after = '''
+                pass
+'''
+
+[[mutant]]
+id = "bench-p4-unsettled-timer"
+killed_by = "tests/test_benchmarks.py::test_p4_times_completed_work"
+target = "benches/run_benches.py"
+description = "Record P4 timing before queued GPU work settles"
+
+[[mutant.replacements]]
+before = '''
+            torch.cuda.synchronize()
+            elapsed = time.perf_counter_ns() - t0
+'''
+after = '''
+            elapsed = time.perf_counter_ns() - t0
+            torch.cuda.synchronize()
+'''
+
+[[mutant]]
+id = "bench-p7-mixed-stats"
+killed_by = "tests/test_benchmarks.py::test_p7_reports_one_workloads_stats"
+target = "benches/run_benches.py"
+description = "Mix the slower median with another workload IQR"
+
+[[mutant.replacements]]
+before = '''
+        "iqr_ms": slower["iqr_ms"],
+'''
+after = '''
+        "iqr_ms": max(p_stats["iqr_ms"], a_stats["iqr_ms"]),
+'''
+
+[[mutant]]
+id = "bench-p6-short-circuit"
+killed_by = "tests/test_benchmarks.py::test_p6_runs_every_budget_case"
+target = "benches/run_benches.py"
+description = "Skip remaining budget checks after the first miss"
+
+[[mutant.replacements]]
+before = '''
+        ok = run_once() and ok
+    samples: list[int] = []
+    for _ in range(reps):
+        t0 = time.perf_counter_ns()
+        ok = run_once() and ok
+'''
+after = '''
+        ok = ok and run_once()
+    samples: list[int] = []
+    for _ in range(reps):
+        t0 = time.perf_counter_ns()
+        ok = ok and run_once()
+'''
+
+[[mutant]]
+id = "check-nightly-kani"
+killed_by = "tests/test_verify_mutants.py::test_nightly_checks_kani"
+target = "tools/run_weekly.sh"
+description = "Omit the nightly Kani check"
+
+[[mutant.replacements]]
+before = '''
+  run_stage "kani" cargo kani -p rumc --output-format terse
+'''
+after = ""
+
+[[mutant]]
+id = "check-lean-before-pytest"
+killed_by = "tests/test_checker_formal.py::test_checker_builds_lean_before_cpu_tests"
+target = "tools/run_checks.py"
+description = "Omit the Lean checker build before CPU tests"
+
+[[mutant.replacements]]
+before = '''
+            ["bash", "-c", "cd lean && lake --wfail build rumlean"],
+'''
+after = ""
+
+[[mutant]]
+id = "check-kani-build-jobs"
+killed_by = "tests/test_verify_mutants.py::test_mutant_job_limit"
+target = "tools/run_kani_mutants.py"
+description = "Ignore the caller build-job limit for kani"
+
+[[mutant.replacements]]
+before = '''
+        jobs = min(8, int(env.get("CARGO_BUILD_JOBS", "8")))
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be positive")
+        env["CARGO_BUILD_JOBS"] = str(jobs)
+'''
+after = '''
+        env["CARGO_BUILD_JOBS"] = "8"
+'''
+
+[[mutant]]
+id = "check-frontend-build-jobs"
+killed_by = "tests/test_verify_mutants.py::test_mutant_job_limit"
+target = "tools/run_rust_frontend_mutants.py"
+description = "Ignore the caller build-job limit for frontend"
+
+[[mutant.replacements]]
+before = '''
+        jobs = min(8, int(env.get("CARGO_BUILD_JOBS", "8")))
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be positive")
+        env["CARGO_BUILD_JOBS"] = str(jobs)
+'''
+after = '''
+        env["CARGO_BUILD_JOBS"] = "8"
+'''
+
+[[mutant]]
+id = "check-smt-build-jobs"
+killed_by = "tests/test_verify_mutants.py::test_mutant_job_limit"
+target = "tools/run_smt_mutants.py"
+description = "Ignore the caller build-job limit for smt"
+
+[[mutant.replacements]]
+before = '''
+        jobs = min(8, int(env.get("CARGO_BUILD_JOBS", "8")))
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be positive")
+        env["CARGO_BUILD_JOBS"] = str(jobs)
+'''
+after = '''
+        env["CARGO_BUILD_JOBS"] = "8"
+'''
+
+[[mutant]]
+id = "check-smt-maturin-jobs"
+killed_by = "tests/test_verify_mutants.py::test_mutant_job_limit"
+target = "tools/run_smt_mutants.py"
+description = "Override the inherited job count in the maturin command"
+
+[[mutant.replacements]]
+before = '''
+                env["CARGO_BUILD_JOBS"],
+'''
+after = '''
+                "8",
+'''
+
+[[mutant]]
+id = "check-timed-build-jobs"
+killed_by = "tests/test_verify_mutants.py::test_timed_check_job_limit"
+target = "tools/run_check_timings.py"
+description = "Override the caller build-job limit in timed checks"
+
+[[mutant.replacements]]
+before = '''
+    env = dict(os.environ, CARGO_BUILD_JOBS=jobs, RUM_REQUIRE_CUDA="1")
+'''
+after = '''
+    env = dict(os.environ, CARGO_BUILD_JOBS="8", RUM_REQUIRE_CUDA="1")
+'''
+
+[[mutant]]
+id = "check-timed-invalid-jobs"
+killed_by = "tests/test_verify_mutants.py::test_timed_check_job_limit"
+target = "tools/run_check_timings.py"
+description = "Start timed checks with an invalid build-job limit"
+
+[[mutant.replacements]]
+before = '''
+    if len(jobs) != 1 or jobs not in "12345678":
+        print("CARGO_BUILD_JOBS must be an integer from 1 to 8", file=sys.stderr)
+        return 2
+'''
+after = ""
+
+[[mutant]]
+id = "check-just-build-jobs"
+killed_by = "tests/test_verify_mutants.py::test_just_job_shell_commands"
+target = "justfile"
+description = "Override the caller build-job limit in Rust recipes"
+
+[[mutant.replacements]]
+before = '''
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-8}" cargo clippy --workspace --all-targets -- -D warnings
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-8}" cargo test --workspace
+    uv run --no-sync python tools/check_stub_drift.py
+'''
+after = '''
+    CARGO_BUILD_JOBS=8 cargo clippy --workspace --all-targets -- -D warnings
+    CARGO_BUILD_JOBS=8 cargo test --workspace
+    uv run --no-sync python tools/check_stub_drift.py
+'''
+
+[[mutant.replacements]]
+before = '''
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-8}" cargo clippy --workspace --all-targets -- -D warnings
+    CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS-8}" cargo test --workspace
+'''
+after = '''
+    CARGO_BUILD_JOBS=8 cargo clippy --workspace --all-targets -- -D warnings
+    CARGO_BUILD_JOBS=8 cargo test --workspace
+'''
+
+[[mutant]]
+id = "check-just-invalid-jobs"
+killed_by = "tests/test_verify_mutants.py::test_just_job_shell_commands"
+target = "justfile"
+description = "Let invalid job counts reach Rust recipes"
+
+[[mutant.replacements]]
+before = '''
+    @case "${CARGO_BUILD_JOBS-8}" in [12345678]) ;; *) echo "CARGO_BUILD_JOBS must be an integer from 1 to 8" >&2; exit 2;; esac
+'''
+after = '''
+    @case "${CARGO_BUILD_JOBS-8}" in *) ;; esac
+'''
+
+[[mutant]]
+id = "check-weekly-mutant-jobs"
+killed_by = "tests/test_verify_mutants.py::test_weekly_exit"
+target = "tools/run_weekly.sh"
+description = "Override a lower weekly mutation worker count"
+
+[[mutant.replacements]]
+before = '''
+run_stage "cargo_mutants_rumc_core" env CARGO_BUILD_JOBS=1 cargo mutants --package rumc --exclude crates/rumc-core/src/kani.rs --exclude crates/rumc-core/src/kani_support.rs --exclude crates/rumc-core/src/bin/emit_schema.rs --jobs "$MUTANT_JOBS" --timeout 120 --output "$mutants_dir"
+'''
+after = '''
+run_stage "cargo_mutants_rumc_core" env CARGO_BUILD_JOBS=1 cargo mutants --package rumc --exclude crates/rumc-core/src/kani.rs --exclude crates/rumc-core/src/kani_support.rs --exclude crates/rumc-core/src/bin/emit_schema.rs --jobs 4 --timeout 120 --output "$mutants_dir"
+'''
+
+[[mutant]]
+id = "check-weekly-invalid-jobs"
+killed_by = "tests/test_verify_mutants.py::test_weekly_exit"
+target = "tools/run_weekly.sh"
+description = "Start weekly work with an invalid mutation worker count"
+
+[[mutant.replacements]]
+before = '''
+case "$MUTANT_JOBS" in
+  [1234]) ;;
+  *) echo "RUM_MUTANT_JOBS must be an integer from 1 to 4" >&2; exit 2 ;;
+esac
+'''
+after = ""
+
+[[mutant]]
+id = "check-lean-affinity-widen"
+killed_by = "tests/test_verify_mutants.py::test_lean_mutant_affinity"
+target = "tools/run_lean_mutants.sh"
+description = "Widen each Lean command beyond inherited CPU affinity"
+
+[[mutant.replacements]]
+before = '''
+BASE_LEAN_PATH="$(taskset -c "$LEAN_CPUS" lake env printenv LEAN_PATH)"
+'''
+after = '''
+BASE_LEAN_PATH="$(taskset -c 0-7 lake env printenv LEAN_PATH)"
+'''
+
+[[mutant.replacements]]
+before = '''
+  taskset -c "$LEAN_CPUS" env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$work" "$work/$rel_file" -o "$out_olean" >"$log" 2>&1
+'''
+after = '''
+  taskset -c 0-7 env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$work" "$work/$rel_file" -o "$out_olean" >"$log" 2>&1
+'''
+
+[[mutant.replacements]]
+before = '''
+      taskset -c "$LEAN_CPUS" env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$LEAN_DIR" "$LEAN_DIR/$dep" -o "$dep_olean" >"$dep_log" 2>&1
+'''
+after = '''
+      taskset -c 0-7 env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$LEAN_DIR" "$LEAN_DIR/$dep" -o "$dep_olean" >"$dep_log" 2>&1
+'''
+
+[[mutant]]
+id = "check-lean-affinity-cap"
+killed_by = "tests/test_verify_mutants.py::test_lean_mutant_affinity"
+target = "tools/run_lean_mutants.sh"
+description = "Remove the default eight-CPU cap for Lean mutants"
+
+[[mutant.replacements]]
+before = '''
+LEAN_CPUS="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:8])))')" || exit 1
+'''
+after = '''
+LEAN_CPUS="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0)))))')" || exit 1
+'''
+
+[[mutant]]
+id = "hole-output-layout"
+killed_by = "tests/test_link_runtime.py::test_hole_rejects_non_strided_output_at_runtime"
+target = "python/rumc/_materialize.py"
+description = "Accept a non-strided hole output at runtime"
+
+[[mutant.replacements]]
+before = '''
+    if out.layout != torch.strided:
+        raise RumLinkError(
+            f"hole {name} expected a strided tensor, found {out.layout}"
+        )
+'''
+after = ""
+
+[[mutant]]
+id = "check-prepush-lean-build"
+killed_by = "tests/test_verify_mutants.py::test_timed_check_job_limit"
+target = "tools/run_check_timings.py"
+description = "Omit the full Lean library build in pre-push checks"
+
+[[mutant.replacements]]
+before = '''
+        ("lean_build", ["bash", "-c", "cd lean && lake --wfail build Rum"]),
+'''
+after = ""
+
+[[mutant]]
+id = "check-prepush-axioms"
+killed_by = "tests/test_verify_mutants.py::test_timed_check_axioms"
+target = "tools/run_check_timings.py"
+description = "Accept sorryAx in a pinned axiom report"
+
+[[mutant.replacements]]
+before = '''
+            {axiom.strip() for axiom in axioms.split(",") if axiom.strip()} <= allowed
+'''
+after = '''
+            {axiom.strip() for axiom in axioms.split(",") if axiom.strip()} <= (allowed | {"sorryAx"})
+'''

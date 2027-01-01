@@ -1,9 +1,0 @@
---- a/python/rumc/module.py
-+++ b/python/rumc/module.py
-@@ -162,5 +162,5 @@
-             return
-         rng_state = None
--        if mode == "trainable":
-+        if False:
-             plan = materialize(
-                 self._layout,

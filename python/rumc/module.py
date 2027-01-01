@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from math import isnan, prod, sqrt
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, Unpack, cast
 
 import torch
 from torch import Tensor, nn
@@ -13,7 +13,14 @@ from torch import Tensor, nn
 import rumc
 
 from ._certificate import Certificate, certificate_hash
-from ._materialize import Binding, Device, execute, materialize, validate_pair
+from ._materialize import (
+    Binding,
+    Device,
+    device_mismatch,
+    execute,
+    materialize,
+    validate_pair,
+)
 from ._store import DEFAULT_STORE, BufferKey, BufferStore
 from .errors import (
     CertificateError,
@@ -42,9 +49,8 @@ def _strided(x: object) -> bool:
 class CompiledModule(nn.Module):
     """The frozen compiled weights compute the program in true-first coordinates.
 
-    Each input must be either unbatched or carry one consistent leading batch
-    axis. Programs declaring externs go beyond the papers' theorems because
-    holes are opaque neural maps. Bind these programs with link before use.
+    Pass unbatched inputs or give every input the same leading batch size.
+    Call link before running a program that declares externs.
     """
 
     _target: Tensor
@@ -222,6 +228,10 @@ class CompiledModule(nn.Module):
     def max_nat_support(self) -> int:
         return self._nat_limit
 
+    @property
+    def max_plan_ops(self) -> int:
+        return self._max_plan_ops
+
     def lir(self) -> str:
         return show(self._layout)
 
@@ -243,10 +253,7 @@ class CompiledModule(nn.Module):
             if not _strided(x):
                 raise RumShapeError(f"slot {i} ({slot.name}) needs a strided tensor")
             if x.dtype != anchor.dtype or x.device != anchor.device:
-                raise RumDeviceError(
-                    f"slot {i} ({slot.name}) expected {anchor.device} "
-                    f"{anchor.dtype}, found {x.device} {x.dtype}"
-                )
+                raise device_mismatch(f"slot {i} ({slot.name})", anchor, x)
             if i == 0 and x.ndim == len(slot.shape) + 1:
                 batch = (x.shape[0],)
             if slot.shape == (-1,):
@@ -276,7 +283,9 @@ class CompiledModule(nn.Module):
         try:
             probe = fn(self._target)
         except (AssertionError, RuntimeError, TypeError) as exc:
-            raise RumDeviceError(f"cannot move compiled buffers: {exc}") from exc
+            raise RumDeviceError(
+                f"cannot move compiled buffers: {exc}; supported devices: (cpu, cuda)"
+            ) from exc
         validate_pair(probe.device, probe.dtype)
         if self._mode != "frozen":
             super()._apply(fn, recurse=recurse)  # pyright: ignore[reportUnknownMemberType]
@@ -454,9 +463,20 @@ class CompiledModule(nn.Module):
         else:
             size = prod(dims) * prod(self.signature.output.shape)
         if size > self._budget:
+            largest_name = "none"
+            largest_elems = 0
+            for buf in self._layout.buffers:
+                buf_elems = prod(buf.shape)
+                if buf_elems >= largest_elems:
+                    largest_name = buf.name
+                    largest_elems = buf_elems
+            ty_desc = " -> ".join(
+                str(s.ty) for s in (*slots, self.signature.output)
+            )
             raise RumError(
                 "R0402",
-                f"dense tensor needs {size} elements, budget {self._budget}",
+                f"dense tensor needs {size} elements, budget {self._budget}; "
+                f"largest buffer {largest_name} ({largest_elems} elems), type {ty_desc}",
                 hint="Use forward or increase max_dense_elems.",
             )
         if not dims:
@@ -480,13 +500,27 @@ class CompiledModule(nn.Module):
                 )
                 args.append(basis.reshape((end - start,) + slot.shape))
                 idx = idx // d
-            outputs.append(self.forward(*args))
-        return (
-            torch.cat(outputs)
-            .T.contiguous()
-            .reshape(self.signature.output.shape + tuple(reversed(dims)))
+            outputs.append(self.forward(*args).mT)
+        return torch.cat(outputs, dim=-1).reshape(
+            self.signature.output.shape + tuple(reversed(dims))
         )
 
 
-def compile(program: TypedProgram | Program | str, **kwargs: Any) -> CompiledModule:
+class _CompileOptions(TypedDict, total=False):
+    mode: Mode
+    device: Device
+    dtype: torch.dtype
+    max_dense_elems: int
+    max_nat_support: int
+    max_plan_ops: int
+    elaborate: bool
+    slack: int
+    pinning: str
+    generator: torch.Generator | None
+    store: BufferStore | None
+
+
+def compile(
+    program: TypedProgram | Program | str, **kwargs: Unpack[_CompileOptions]
+) -> CompiledModule:
     return CompiledModule(program, **kwargs)

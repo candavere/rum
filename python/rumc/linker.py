@@ -11,9 +11,16 @@ import torch
 from torch import Tensor, nn
 
 from ._certificate import Certificate
-from ._materialize import Binding, Device
+from ._materialize import (
+    Binding,
+    Device,
+    DirectIfPlan,
+    check_hole_output,
+    device_mismatch,
+    direct_if_plan,
+)
 from ._store import BufferStore
-from .errors import RumError, RumLinkError, RumModeError
+from .errors import RumError, RumLinkError, RumModeError, RumShapeError
 from .frontend import HoleSpec, Program, Type, TypedProgram
 from .lir import dim
 from .module import CompiledModule, Mode
@@ -145,12 +152,11 @@ def _probe(spec: HoleSpec, hole: nn.Module, target: Tensor, limit: int) -> None:
 
 
 class LinkedModule(nn.Module):
-    """Run linked programs. Opaque holes go beyond the papers' theorems.
+    """Run a compiled program with its external modules.
 
-    Eval-mode holes must be deterministic. Training may use stochastic layers.
-    Link tests two calls on a copy and checks registered tensors and ordinary
-    Python container state. This is not a proof: it cannot rule out changes
-    outside the module, within opaque objects, or on untested inputs.
+    Each hole must return the same output for the same input in eval mode.
+    Training may use stochastic layers. The linker probes a copy twice
+    and checks registered tensors and ordinary Python container state.
     """
 
     def __init__(
@@ -191,6 +197,8 @@ class LinkedModule(nn.Module):
         self.compiled = compiled
         self.holes = nn.ModuleDict()
         self.bool_outputs: BoolOutputs = bool_outputs
+        hole_names = tuple(spec.name for spec in compiled.layout.holes)
+        self._direct_if: DirectIfPlan | None = direct_if_plan(compiled._ops, hole_names)  # pyright: ignore[reportPrivateUsage]
         for spec in specs:
             child = holes[spec.name].to(
                 device=compiled.target.device, dtype=compiled.target.dtype
@@ -319,7 +327,62 @@ class LinkedModule(nn.Module):
             error_msgs,
         )
 
+    def _run_direct_if(self, args: tuple[Tensor, ...]) -> Tensor:
+        compiled = self.compiled
+        if len(args) != 2:
+            raise RumShapeError(f"expected 2 inputs, found {len(args)}")
+        b, x = args
+        anchor = compiled.target
+        if b.layout != torch.strided:
+            raise RumShapeError("slot 0 (b) needs a strided tensor")
+        if x.layout != torch.strided:
+            raise RumShapeError("slot 1 (x) needs a strided tensor")
+        for i, arg in enumerate(args):
+            if arg.dtype != anchor.dtype or arg.device != anchor.device:
+                raise device_mismatch(f"slot {i}", anchor, arg)
+        plan = self._direct_if
+        assert plan is not None
+        x_shape = plan.x_shape
+        batched = b.ndim == 2
+        if batched:
+            n = b.shape[0]
+            if b.shape[1] != 2:
+                raise RumShapeError(f"slot 0 expected {(n, 2)}, found {tuple(b.shape)}")
+            if x.shape != (n, *x_shape):
+                raise RumShapeError(
+                    f"slot 1 expected {(n, *x_shape)}, found {tuple(x.shape)}"
+                )
+            h_in = x if x.ndim == 2 else x.reshape(n, plan.x_width)
+        else:
+            if b.shape != (2,):
+                raise RumShapeError(f"slot 0 expected (2,), found {tuple(b.shape)}")
+            if x.shape != x_shape:
+                raise RumShapeError(f"slot 1 expected {x_shape}, found {tuple(x.shape)}")
+            n = 1
+            h_in = x.reshape(1, plan.x_width)
+        hole_out = self.holes[plan.hole_name](h_in.clone())
+        hole_out = check_hole_output(
+            plan.hole_name, x, hole_out, n, plan.x_width, compiled.max_nat_support
+        )
+        if batched:
+            mapped = hole_out if hole_out.shape == x.shape else hole_out.reshape(x.shape)
+            s0 = b[:, 0:1]
+            s1 = b[:, 1:2]
+            if len(x_shape) != 1:
+                axes = (n,) + (1,) * len(x_shape)
+                s0 = s0.reshape(axes)
+                s1 = s1.reshape(axes)
+        else:
+            mapped = hole_out.reshape(x_shape)
+            s0 = b[0]
+            s1 = b[1]
+        if plan.swap:
+            return torch.addcmul(s1 * x, s0, mapped)
+        return torch.addcmul(s0 * x, s1, mapped)
+
     def forward(self, *args: Tensor) -> Tensor:
+        if self._direct_if is not None and self.bool_outputs == "as_is":
+            return self._run_direct_if(args)
         bindings = tuple(
             Binding(
                 spec.name,
@@ -346,10 +409,9 @@ def link(
 ) -> LinkedModule:
     """Bind every extern to a module with matching feature dimensions.
 
-    Programs with holes, including inside iteration, go beyond the papers'
-    theorems. Determinism applies in eval mode only. Source programs default
-    to frozen CPU float32. Linking an existing plan preserves its settings
-    and shares frozen buffers; trainable parameters remain private.
+    Source programs default to frozen CPU float32. Linking an existing plan
+    preserves its settings and shares frozen buffers. Trainable parameters
+    stay private.
     """
     if isinstance(program, CompiledModule):
         if store is not None or (

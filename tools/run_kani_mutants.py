@@ -31,16 +31,12 @@ MUTANTS: tuple[KaniMutant, ...] = (
         name="dim_fun_uses_sum",
         target="crates/rumc-core/src/types.rs",
         old=(
-            "fn mul_dim(acc: u64, factor: u64) -> Result<u64, RumError> {\n"
-            "    acc.checked_mul(factor)\n"
-            '        .ok_or_else(|| RumError::layout("R0401", "dimension exceeds u64", "Factor the type."))\n'
-            "}"
+            "fn mul_dim_for(ty: &Type, acc: u64, factor: u64) -> Result<u64, RumError> {\n"
+            "    match acc.checked_mul(factor) {"
         ),
         new=(
-            "fn mul_dim(acc: u64, factor: u64) -> Result<u64, RumError> {\n"
-            "    acc.checked_add(factor)\n"
-            '        .ok_or_else(|| RumError::layout("R0401", "dimension exceeds u64", "Factor the type."))\n'
-            "}"
+            "fn mul_dim_for(ty: &Type, acc: u64, factor: u64) -> Result<u64, RumError> {\n"
+            "    match acc.checked_add(factor) {"
         ),
         harness="verify_dim_fun_product",
         diff_summary="replace checked_mul with checked_add in mul_dim",
@@ -52,7 +48,7 @@ MUTANTS: tuple[KaniMutant, ...] = (
         old=(
             "fn mul_dim(acc: u64, factor: u64) -> Result<u64, RumError> {\n"
             "    acc.checked_mul(factor)\n"
-            '        .ok_or_else(|| RumError::layout("R0401", "dimension exceeds u64", "Factor the type."))\n'
+            '        .ok_or_else(|| overflow_dim_err("dimension", acc, factor))\n'
             "}"
         ),
         new=(
@@ -74,9 +70,9 @@ MUTANTS: tuple[KaniMutant, ...] = (
             "        let ud = u64::try_from(d).map_err(|_| {\n"
             '            RumError::layout("R0401", "negative dimension in shape", "Factor the type.")\n'
             "        })?;\n"
-            "        acc = acc.checked_mul(ud).ok_or_else(|| {\n"
-            '            RumError::layout("R0401", "shape product exceeds u64", "Factor the type.")\n'
-            "        })?;\n"
+            "        acc = acc\n"
+            "            .checked_mul(ud)\n"
+            "            .ok_or_else(|| overflow_shape_err(shape, acc, ud))?;\n"
             "    }\n"
             "    Ok(acc)\n"
             "}"
@@ -88,9 +84,9 @@ MUTANTS: tuple[KaniMutant, ...] = (
             "        let ud = u64::try_from(d).map_err(|_| {\n"
             '            RumError::layout("R0401", "negative dimension in shape", "Factor the type.")\n'
             "        })?;\n"
-            "        acc = acc.checked_mul(ud).ok_or_else(|| {\n"
-            '            RumError::layout("R0401", "shape product exceeds u64", "Factor the type.")\n'
-            "        })?;\n"
+            "        acc = acc\n"
+            "            .checked_mul(ud)\n"
+            "            .ok_or_else(|| overflow_shape_err(shape, acc, ud))?;\n"
             "    }\n"
             "    Ok(acc.saturating_add(1))\n"
             "}"
@@ -195,7 +191,10 @@ def _run_one(mutant: KaniMutant, shared_target: Path) -> bool:
         _apply_patch(ws, mutant)
 
         env = os.environ.copy()
-        env["CARGO_BUILD_JOBS"] = "8"
+        jobs = min(8, int(env.get("CARGO_BUILD_JOBS", "8")))
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be positive")
+        env["CARGO_BUILD_JOBS"] = str(jobs)
         env["CARGO_TARGET_DIR"] = str(shared_target)
 
         proc = subprocess.run(

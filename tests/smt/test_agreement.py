@@ -1,7 +1,8 @@
-"""Exhaustive Z3 vs Rust agreement, 3-way audit rejections, and bounded metatheory."""
+"""Exhaustive Z3 vs Rust agreement, 3-way checks of invalid terms, and bounded metatheory."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 from tests.smt.rules import check_term, encode_judgment, make_env, type_to_rum_str
 from tools.check_lean_diff import RUM_TYPE, U, _bodies_exact, _emb
 
-AUDIT_PROGRAMS: dict[str, tuple[str, Any, tuple[tuple[str, Any], ...]]] = {
+INVALID_PROGRAMS: dict[str, tuple[str, Any, tuple[tuple[str, Any], ...]]] = {
     "iter_capture": (
         (
             "def bad : Nat -> Bool -> Bool = "
@@ -88,9 +89,9 @@ def _rust_check_body(ta: Any, tb: Any, bstr: str) -> tuple[bool, str | None]:
 
 
 def _check_chunk(
-    args: tuple[Any, Any, list[tuple[Any, str]]],
+    args: tuple[Any, Any, int],
 ) -> tuple[int, int, int, list[str]]:
-    ta, tb, bodies = args
+    ta, tb, max_size = args
     z3.set_param("parallel.enable", False)
     env = make_env(bv_width=8)
     solver = z3.Solver(ctx=env.ctx)
@@ -99,7 +100,11 @@ def _check_chunk(
     mismatches = 0
     samples: list[str] = []
     params = (("a", ta), ("b", tb))
-    for body, bstr in bodies:
+    def _iter_bodies() -> Any:
+        for sz in range(1, max_size - 1):
+            yield from _bodies_exact(sz, ("a", "b"), 0)
+
+    for body, bstr in _iter_bodies():
         z_ok, z_ty = check_term(body, params, require_exact_params=True, env=env, solver=solver)
         z_full: str | None = None
         if z_ok and z_ty is not None:
@@ -119,16 +124,17 @@ def _check_chunk(
 def test_exhaustive_size7_z3_rust_agreement() -> None:
     """Compare independent Z3 encoding vs Rust checker on all 112,221 size-7 terms."""
     t0 = time.monotonic()
-    all_bodies: list[tuple[Any, str]] = []
-    for s in range(1, 6):
-        all_bodies.extend(_bodies_exact(s, ("a", "b"), 0))
-    tasks = [(ta, tb, all_bodies) for ta in U for tb in U]
+    max_size = int(os.environ.get("RUM_SMT_SIZE", "7"))
+    tasks = [(ta, tb, max_size) for ta in U for tb in U]
 
     accepted = rejected = mismatches = 0
     samples: list[str] = []
     # Bounded worker pool (<= 8 workers, zero nested Z3 parallelism).
     # Note: 9 (ta, tb) chunks fit cleanly into 8 workers.
-    with ProcessPoolExecutor(max_workers=8) as pool:
+    workers = min(8, int(os.environ.get("RUM_SMT_JOBS", "8")))
+    if workers < 1:
+        raise ValueError("RUM_SMT_JOBS must be positive")
+    with ProcessPoolExecutor(max_workers=workers) as pool:
         for a, r, m, s in pool.map(_check_chunk, tasks):
             accepted += a
             rejected += r
@@ -140,7 +146,8 @@ def test_exhaustive_size7_z3_rust_agreement() -> None:
         f"\nZ3_AGREEMENT: terms={total} accepted={accepted} rejected={rejected} "
         f"mismatches={mismatches} wall_s={elapsed:.3f}"
     )
-    assert total == 112221, f"expected 112221 enumerated terms, got {total}"
+    if max_size == 7:
+        assert total == 112221, f"expected 112221 enumerated terms, got {total}"
     assert mismatches == 0, f"found {mismatches} Z3/Rust mismatches: {samples[:5]}"
 
 
@@ -176,14 +183,14 @@ def test_vec_extern_and_case_m4_in_z3() -> None:
     assert not ok
 
 
-def test_audit_rejections_three_way() -> None:
-    """All four audit-rejected programs must be rejected by Rust, Z3, and Lean."""
+def test_invalid_terms_three_way() -> None:
+    """All four invalid programs must be rejected by Rust, Z3, and Lean."""
     rumlean = ROOT / "lean" / ".lake" / "build" / "bin" / "rumlean"
     assert rumlean.is_file(), f"missing rumlean binary at {rumlean}"
 
-    sources = [item[0] for item in AUDIT_PROGRAMS.values()]
-    with tempfile.TemporaryDirectory(prefix="rum-audit-") as tmp:
-        corpus = Path(tmp) / "audit.txt"
+    sources = [item[0] for item in INVALID_PROGRAMS.values()]
+    with tempfile.TemporaryDirectory(prefix="rum-invalid-") as tmp:
+        corpus = Path(tmp) / "invalid.txt"
         corpus.write_text("\n".join(sources) + "\n", encoding="utf-8")
         proc = subprocess.run(
             [str(rumlean), "--batch", str(corpus)],
@@ -192,15 +199,15 @@ def test_audit_rejections_three_way() -> None:
             check=True,
         )
     lean_lines = proc.stdout.strip().splitlines()
-    assert len(lean_lines) == len(AUDIT_PROGRAMS)
+    assert len(lean_lines) == len(INVALID_PROGRAMS)
 
-    for (name, (src, term, params)), lline in zip(AUDIT_PROGRAMS.items(), lean_lines, strict=True):
+    for (name, (src, term, params)), lline in zip(INVALID_PROGRAMS.items(), lean_lines, strict=True):
         with pytest.raises(RumError):
             rumc.check(src)
         z_ok, _ = check_term(term, params)
-        assert not z_ok, f"Z3 wrongly accepted audit case {name}"
+        assert not z_ok, f"Z3 wrongly accepted invalid case {name}"
         _, lres = lline.split("|", 1)
-        assert lres == "REJECT", f"Lean wrongly accepted audit case {name}: {lres}"
+        assert lres == "REJECT", f"Lean wrongly accepted invalid case {name}: {lres}"
 
 
 def test_bounded_z3_metatheory_checks() -> None:

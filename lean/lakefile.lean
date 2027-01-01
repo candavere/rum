@@ -23,5 +23,6 @@ package rum
 @[default_target]
 lean_lib Rum
 
+@[default_target]
 lean_exe rumlean where
   root := `Main

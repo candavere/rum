@@ -35,15 +35,14 @@ to normalize Boolean and natural outputs. Vector outputs are unchanged.
 Linking checks the names and runs a shape check on the meta device.
 It then probes each module twice in evaluation mode with the same input.
 An incompatible shape, a state update or differing outputs can raise
-`RumLinkError` (`R0704`). A passing probe does not prove determinism.
-The module must be a deterministic function of its input in evaluation
-mode. Training may use dropout. Linked modules register the supplied
+`RumLinkError` (`R0704`). In evaluation mode, each module
+must return the same result for the same input.
+Training may use dropout. Linked modules register the supplied
 objects as submodules, so moving or training a linked model also affects
 those objects.
 
-Programs with holes, including calls inside iteration, go beyond the
-papers' theorems. Use `rumc.multilinear_slots(rumc.check(source))` to
-find the zero-based input indices that do not feed hole arguments.
+Use `rumc.multilinear_slots(rumc.check(source))` to find the zero-based
+indices of inputs that bypass external functions.
 In this example only the selector, index 0, qualifies.
 
 ## Change compiled weights

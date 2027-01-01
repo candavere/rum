@@ -35,14 +35,7 @@ pub fn is_ascii_decimal(word: &str) -> bool {
 }
 
 pub fn is_all_ascii(bytes: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] >= 128 {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    bytes.iter().all(|&b| b < 128)
 }
 
 pub fn strip_leading_zeros(word: &str) -> &str {
@@ -59,10 +52,7 @@ pub fn parse_u32_ascii(word: &str) -> Option<u32> {
     if bytes.is_empty() {
         return None;
     }
-    let mut start = 0usize;
-    while start < bytes.len() && bytes[start] == b'0' {
-        start += 1;
-    }
+    let start = bytes.iter().position(|&b| b != b'0').unwrap_or(bytes.len());
     let rest = &bytes[start..];
     if rest.is_empty() {
         return Some(0);
@@ -138,26 +128,23 @@ impl<'a> Lexer<'a> {
     fn next_ascii_token(&mut self) -> Result<Token<'a>, RumError> {
         let bytes = self.source.as_bytes();
         let len = bytes.len();
-        let mut idx = self.pos;
+        let mut idx = len;
         let mut in_comment = false;
-        while idx < len {
-            let b = bytes[idx];
+        for (i, &b) in bytes.iter().enumerate().skip(self.pos) {
             if in_comment {
-                idx += 1;
                 if b == b'\r' || b == b'\n' {
                     in_comment = false;
                 }
                 continue;
             }
             if b.is_ascii_whitespace() {
-                idx += 1;
                 continue;
             }
             if b == b'#' {
-                idx += 1;
                 in_comment = true;
                 continue;
             }
+            idx = i;
             break;
         }
         if idx >= len {
@@ -176,15 +163,11 @@ impl<'a> Lexer<'a> {
             });
         }
         if b.is_ascii_alphabetic() || b == b'_' {
-            let mut end = start + 1;
-            while end < len {
-                let c = bytes[end];
-                if c.is_ascii_alphanumeric() || c == b'_' {
-                    end += 1;
-                } else {
-                    break;
-                }
-            }
+            let extra = bytes[start + 1..]
+                .iter()
+                .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+                .count();
+            let end = start + 1 + extra;
             self.pos = end;
             return Ok(Token {
                 value: self.source.get(start..end).unwrap_or(""),
@@ -195,13 +178,12 @@ impl<'a> Lexer<'a> {
         if b.is_ascii_digit() {
             let mut end = start + 1;
             let mut all_digits = true;
-            while end < len {
-                let c = bytes[end];
+            for (i, &c) in bytes.iter().enumerate().skip(start + 1) {
                 if c.is_ascii_digit() {
-                    end += 1;
+                    end = i + 1;
                 } else if c.is_ascii_alphanumeric() || c == b'_' {
                     all_digits = false;
-                    end += 1;
+                    end = i + 1;
                 } else {
                     break;
                 }
@@ -243,31 +225,28 @@ impl<'a> Lexer<'a> {
         if self.ascii {
             return self.next_ascii_token();
         }
-        let mut idx = self.pos;
-        loop {
-            let Some((ch, w)) = self.peek_char(idx) else {
-                self.pos = self.source.len();
-                return Ok(self.eof());
-            };
+        let mut idx = self.source.len();
+        let mut in_comment = false;
+        for (rel, ch) in self.source[self.pos..].char_indices() {
+            if in_comment {
+                if ch == '\r' || ch == '\n' {
+                    in_comment = false;
+                }
+                continue;
+            }
             let is_ws = if ch.is_ascii() {
                 ch.is_ascii_whitespace()
             } else {
                 ch.is_whitespace()
             };
             if is_ws {
-                idx += w;
                 continue;
             }
             if ch == '#' {
-                idx += w;
-                while let Some((c, cw)) = self.peek_char(idx) {
-                    idx += cw;
-                    if c == '\r' || c == '\n' {
-                        break;
-                    }
-                }
+                in_comment = true;
                 continue;
             }
+            idx = self.pos + rel;
             break;
         }
 
@@ -300,14 +279,12 @@ impl<'a> Lexer<'a> {
             }
         }
         if ch.is_ascii() && (ch.is_ascii_alphabetic() || ch == '_') {
-            let mut end = start + w;
-            while let Some((c, cw)) = self.peek_char(end) {
-                if c.is_ascii() && (c.is_ascii_alphanumeric() || c == '_') {
-                    end += cw;
-                } else {
-                    break;
-                }
-            }
+            let tail = &self.source[start + w..];
+            let extra = tail
+                .char_indices()
+                .find(|&(_, c)| !(c.is_ascii() && (c.is_ascii_alphanumeric() || c == '_')))
+                .map_or(tail.len(), |(i, _)| i);
+            let end = start + w + extra;
             self.pos = end;
             return Ok(Token {
                 value: self.source.get(start..end).unwrap_or(""),
@@ -321,19 +298,18 @@ impl<'a> Lexer<'a> {
             ch.is_numeric()
         };
         if is_num {
-            let mut end = start + w;
-            while let Some((c, cw)) = self.peek_char(end) {
-                let cont = if c.is_ascii() {
-                    c.is_ascii_alphanumeric() || c == '_'
-                } else {
-                    c.is_alphanumeric()
-                };
-                if cont {
-                    end += cw;
-                } else {
-                    break;
-                }
-            }
+            let tail = &self.source[start + w..];
+            let extra = tail
+                .char_indices()
+                .find(|&(_, c)| {
+                    if c.is_ascii() {
+                        !(c.is_ascii_alphanumeric() || c == '_')
+                    } else {
+                        !c.is_alphanumeric()
+                    }
+                })
+                .map_or(tail.len(), |(i, _)| i);
+            let end = start + w + extra;
             self.pos = end;
             let word = self.source.get(start..end).unwrap_or("");
             if !is_ascii_decimal(word) {

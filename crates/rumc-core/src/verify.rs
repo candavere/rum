@@ -510,40 +510,34 @@ pub(crate) fn verify_tir_fragment_inner(
 }
 
 fn is_exact_split(parent: &[u32], left: &[u32], right: &[u32]) -> bool {
-    let mut i = 0;
-    let mut j = 0;
-    let mut k = 0;
-    while i < left.len() && j < right.len() {
-        let lv = left[i];
-        let rv = right[j];
+    let mut li = left.iter().copied();
+    let mut ri = right.iter().copied();
+    let mut pi = parent.iter().copied();
+    let (mut next_l, mut next_r) = (li.next(), ri.next());
+    while let (Some(lv), Some(rv)) = (next_l, next_r) {
         if lv == rv {
             return false;
         }
-        let next = if lv < rv {
-            i += 1;
+        let expected = if lv < rv {
+            next_l = li.next();
             lv
         } else {
-            j += 1;
+            next_r = ri.next();
             rv
         };
-        if parent.get(k) != Some(&next) {
+        if pi.next() != Some(expected) {
             return false;
         }
-        k += 1;
     }
-    while i < left.len() {
-        if parent.get(k) != Some(&left[i]) {
+    for lv in next_l.into_iter().chain(li) {
+        if pi.next() != Some(lv) {
             return false;
         }
-        i += 1;
-        k += 1;
     }
-    while j < right.len() {
-        if parent.get(k) != Some(&right[j]) {
+    for rv in next_r.into_iter().chain(ri) {
+        if pi.next() != Some(rv) {
             return false;
         }
-        j += 1;
-        k += 1;
     }
-    k == parent.len()
+    pi.next().is_none()
 }

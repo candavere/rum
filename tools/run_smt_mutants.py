@@ -169,7 +169,7 @@ MUTANTS: tuple[Mutant, ...] = (
             (
                 "crates/rumc-core/src/resolve.rs",
                 "    let mut scope: SmallMap<&'a str, Binding> = SmallMap::new();",
-                "    let mut scope: SmallMap<&'a str, Vec<Binding>> = SmallMap::new();",
+                "    let mut scope: std::collections::BTreeMap<&'a str, Vec<Binding>> = std::collections::BTreeMap::new();",
             ),
             (
                 "crates/rumc-core/src/resolve.rs",
@@ -291,7 +291,10 @@ def _run_mutant(mutant: Mutant, shared_target: Path) -> bool:
         _apply_mutant(work, mutant)
 
         env = dict(os.environ)
-        env["CARGO_BUILD_JOBS"] = "8"
+        jobs = min(8, int(env.get("CARGO_BUILD_JOBS", "8")))
+        if jobs < 1:
+            raise ValueError("CARGO_BUILD_JOBS must be positive")
+        env["CARGO_BUILD_JOBS"] = str(jobs)
         env["CARGO_TARGET_DIR"] = str(shared_target)
         env["VIRTUAL_ENV"] = str(ROOT / ".venv")
 
@@ -302,7 +305,7 @@ def _run_mutant(mutant: Mutant, shared_target: Path) -> bool:
                 "--offline",
                 "--skip-install",
                 "-j",
-                "8",
+                env["CARGO_BUILD_JOBS"],
                 "-m",
                 "crates/rumc-py/Cargo.toml",
             ],
@@ -316,19 +319,6 @@ def _run_mutant(mutant: Mutant, shared_target: Path) -> bool:
             print(f"ERROR building mutant {mutant.name}:\n{build.stderr}")
             return False
 
-        # For app_contexts_overlap use a well-typed-except-overlap source expression.
-        probe_src = mutant.probe_src
-        if mutant.name == "app_contexts_overlap":
-            probe_src = (
-                "def bad : (Bool -> Bool) -> Bool = "
-                "fun f: Bool -> Bool. (fun g: Bool -> Bool. g true) f"
-            )
-            # Test overlapping App directly: `fun f. (fun a. fun b. true) f f`
-            probe_src = (
-                "def bad : ((Bool -> Bool) -> (Bool -> Bool) -> Bool) -> (Bool -> Bool) -> Bool = "
-                "fun k: (Bool -> Bool) -> (Bool -> Bool) -> Bool. fun f: Bool -> Bool. k f f"
-            )
-
         probe_script = f"""
 import sys
 sys.path.insert(0, {str(work / 'python')!r})
@@ -338,7 +328,7 @@ from tests.smt.rules import check_term
 
 z_ok, _ = check_term({mutant.probe_term}, {mutant.probe_params})
 try:
-    rumc.check({probe_src!r})
+    rumc.check({mutant.probe_src!r})
     r_ok = True
 except rumc.Diagnostic as exc:
     r_ok = False

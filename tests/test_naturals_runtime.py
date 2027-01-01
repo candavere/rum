@@ -270,29 +270,19 @@ def test_closed_inner_iteration_folds_without_erasing_dynamic_outer_state():
 
 
 def test_unknown_step_never_evaluated_as_a_closed_map():
-    # No extern surface syntax here. Exercise the optimizer boundary with
-    # a synthetic opaque call whose *linear* context looks closed.
-    from rumc._nat import finish, with_powers
-    from rumc._regions import RegionScope, _Budget, lower
+    class Flip(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.flip(-1)
 
-    program = rumc.check(
-        "def f:Bool=iter 3 {zero=>true;succ x=>if x then false else true}"
-    )
-    raw = lower(program, 1 << 24, 1 << 20)
-    root = program.root
-    count, base, body = root.children
-    unknown = replace(
-        body,
-        kind="App",
-        children=(replace(body, kind="Hole", children=(), ctx=()), body.children[0]),
-    )
-    n = replace(root, children=(count, base, unknown))
-    scope = RegionScope(_Budget(root, 1 << 24, 1 << 20, frozenset()))
-    op = replace(raw.plan[-2], buf="", cycle=-1)
-    assert with_powers(op, n, scope) is op
-    assert not scope.budget.buffers
-    linked = replace(raw, holes=("opaque",))
-    assert finish(linked, 4096, 1 << 24, 1 << 20) == linked
+    for count in (0, 3):
+        source = f"extern h:Bool->Bool def f:Bool=iter {count} {{zero=>true;succ x=>h x}}"
+        plan = rumc.compile(source, dtype=F64)
+        assert "Unfold(" in plan.lir() and "Hole(" in plan.lir()
+        assert "powers=" not in plan.lir()
+        identity = rumc.link(plan, {"h": torch.nn.Identity()})
+        negate = rumc.link(plan, {"h": Flip()})
+        assert torch.equal(identity(), torch.eye(2, dtype=F64)[0])
+        assert torch.equal(negate(), torch.eye(2, dtype=F64)[count % 2])
 
 
 @pytest.mark.parametrize(

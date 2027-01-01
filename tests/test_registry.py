@@ -15,7 +15,7 @@ EVALUATOR_MARKERS: dict[str, str] = {
     "Extern": '"Extern"',
     "Fun": '"Fun"',
     "App": 'node.kind == "App"',
-    "If": 'node.kind == "If"',
+    "If": 'node.kind in ("If", "Succ", "Iter")',
     "Numeral": '"Numeral"',
     "Zero": '"Zero"',
     "Succ": 'node.kind == "Succ"',

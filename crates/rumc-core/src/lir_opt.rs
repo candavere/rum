@@ -9,7 +9,7 @@ use crate::tir::{NodeId, TirKind, TypedProgram};
 use crate::types::{checked_prod_u64, Type};
 
 pub fn with_powers(
-    op: Op,
+    mut op: Op,
     program: &TypedProgram,
     node_id: NodeId,
     budget: &mut Budget,
@@ -23,7 +23,12 @@ pub fn with_powers(
     budget.power_ops = budget.basis_ops;
     budget.basis_ops = mandatory;
     match res {
-        Ok(out) => Ok(out),
+        Ok(None) => Ok(op),
+        Ok(Some((name, cycle))) => {
+            op.buf = name;
+            op.cycle = cycle;
+            Ok(op)
+        }
         Err(err) if err.code() == "R0405" => Ok(op),
         Err(err) => Err(err),
     }
@@ -34,31 +39,31 @@ fn try_powers(
     program: &TypedProgram,
     node_id: NodeId,
     budget: &mut Budget,
-) -> Result<Op, RumError> {
+) -> Result<Option<(String, i64)>, RumError> {
     let size = checked_prod_u64(&op.shape)?;
     let node = &program.nodes[node_id.0 as usize];
     if node.children.len() != 3 {
-        return Ok(op.clone());
+        return Ok(None);
     }
     let body = node.children[2];
     let Some(sq) = size.checked_mul(size) else {
-        return Ok(op.clone());
+        return Ok(None);
     };
     let avail = budget
         .dense
         .saturating_sub(budget.dense_buffers)
         .saturating_sub(budget.power_elems);
     if size == 0 || sq > avail {
-        return Ok(op.clone());
+        return Ok(None);
     }
     let Some(binder) = node.binder else {
-        return Ok(op.clone());
+        return Ok(None);
     };
     let body_ctx = program
         .ctx_of(program.nodes[body.0 as usize].ctx)
         .unwrap_or(&[]);
     if body_ctx != [binder] {
-        return Ok(op.clone());
+        return Ok(None);
     }
 
     let mut todo = vec![body];
@@ -81,7 +86,7 @@ fn try_powers(
                 | TirKind::Succ
                 | TirKind::Iter
         ) {
-            return Ok(op.clone());
+            return Ok(None);
         }
         todo.extend(n.children.iter().copied());
     }
@@ -90,9 +95,7 @@ fn try_powers(
     for i in 0..size {
         let mut env = SmallMap::new();
         env.insert(CaptureKey::Binder(binder), vec![i]);
-        let mut cols = coordinates(program, body, &env, budget)?;
-        cols.sort_unstable();
-        step.push(cols);
+        step.push(coordinates(program, body, &env, budget)?);
     }
 
     let mut current: Vec<Vec<u64>> = (0..size).map(|i| vec![i]).collect();
@@ -102,16 +105,14 @@ fn try_powers(
         let count = (powers.len() + 1) as u64;
         let needed = count.saturating_mul(sq);
         if needed > avail || count > budget.max_nat_support {
-            return Ok(op.clone());
+            return Ok(None);
         }
         budget.basis_step(size)?;
         let p_idx = (count - 1) as usize;
-        powers.insert(current.clone(), p_idx);
         let mut following: Vec<Vec<u64>> = Vec::with_capacity(size as usize);
         for (j, rows) in current.iter().enumerate() {
-            let uniq: SmallSet<u64> = rows.iter().copied().collect();
-            if uniq.len() != rows.len() {
-                return Ok(op.clone());
+            if rows.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Ok(None);
             }
             for &i in rows {
                 let idx = ((p_idx as u64) * size + i) * size + (j as u64);
@@ -126,6 +127,7 @@ fn try_powers(
             next_rows.sort_unstable();
             following.push(next_rows);
         }
+        powers.insert(current, p_idx);
         current = following;
     }
 
@@ -139,10 +141,7 @@ fn try_powers(
         shape: vec![num_powers as i64, size as i64, size as i64],
         entries,
     });
-    let mut out = op.clone();
-    out.buf = name;
-    out.cycle = cycle;
-    Ok(out)
+    Ok(Some((name, cycle)))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,10 +211,7 @@ fn seal_and_verify(res: Layout) -> Result<Layout, RumError> {
 }
 
 #[cfg(kani)]
-fn seal_and_verify(res: Layout) -> Result<Layout, RumError> {
-    verify_lir_unsealed(&res)?;
-    Ok(res)
-}
+use crate::kani_support::seal_and_verify;
 
 fn plan_has_nat(plan: &[Op]) -> bool {
     let mut stack: Vec<&[Op]> = vec![plan];
@@ -262,12 +258,8 @@ pub fn finish_inner(
     raw = fit_powers(raw, dense, seal)?;
     let any_hole = plan_has_hole(&raw.plan);
     let can_fold = raw.holes.is_empty() || any_hole;
-    let stored: SmallMap<String, Buffer> = raw
-        .buffers
-        .iter()
-        .cloned()
-        .map(|b| (b.name.clone(), b))
-        .collect();
+    let stored: SmallMap<String, &Buffer> =
+        raw.buffers.iter().map(|b| (b.name.clone(), b)).collect();
 
     let mut folds: SmallMap<OpPath, Vec<u64>> = SmallMap::new();
     let mut work: u64 = 0;
@@ -284,7 +276,7 @@ pub fn finish_inner(
         limit: u64,
         max_ops: u64,
         work_limit: u64,
-        stored: &SmallMap<String, Buffer>,
+        stored: &SmallMap<String, &Buffer>,
         folds: &mut SmallMap<OpPath, Vec<u64>>,
         work: &mut u64,
         attempts: &mut u64,
@@ -315,6 +307,27 @@ pub fn finish_inner(
                 && !branch_opaque;
             closed.push(is_closed);
 
+            let mut inspect_branch = |index: usize, sub_params: &[Fact], optional: bool| {
+                path.push(idx);
+                path.push(index);
+                let fact = inspect(
+                    &op.branches[index].plan,
+                    sub_params,
+                    path,
+                    optional,
+                    can_fold,
+                    limit,
+                    max_ops,
+                    work_limit,
+                    stored,
+                    folds,
+                    work,
+                    attempts,
+                );
+                path.pop();
+                path.pop();
+                fact
+            };
             let mut f = Fact::default();
             match op.tag.as_str() {
                 "Param" => {
@@ -387,40 +400,8 @@ pub fn finish_inner(
                         .iter()
                         .map(|&j| facts[j as usize].clone())
                         .collect();
-                    path.push(idx);
-                    path.push(0);
-                    let yes = inspect(
-                        &op.branches[0].plan,
-                        &sub_params,
-                        path,
-                        optional,
-                        can_fold,
-                        limit,
-                        max_ops,
-                        work_limit,
-                        stored,
-                        folds,
-                        work,
-                        attempts,
-                    )?;
-                    path.pop();
-                    path.push(1);
-                    let no = inspect(
-                        &op.branches[1].plan,
-                        &sub_params,
-                        path,
-                        optional,
-                        can_fold,
-                        limit,
-                        max_ops,
-                        work_limit,
-                        stored,
-                        folds,
-                        work,
-                        attempts,
-                    )?;
-                    path.pop();
-                    path.pop();
+                    let yes = inspect_branch(0, &sub_params, optional)?;
+                    let no = inspect_branch(1, &sub_params, optional)?;
                     let selected = facts[op.args[0] as usize].coords.as_deref();
                     f = Fact {
                         length: match (yes.length, no.length) {
@@ -440,47 +421,14 @@ pub fn finish_inner(
                     let mut sub_params: Vec<Fact> =
                         op.args.iter().map(|&j| facts[j as usize].clone()).collect();
                     sub_params.push(Fact::default());
-                    path.push(idx);
-                    path.push(0);
-                    let _ = inspect(
-                        &op.branches[0].plan,
-                        &sub_params,
-                        path,
-                        optional,
-                        can_fold,
-                        limit,
-                        max_ops,
-                        work_limit,
-                        stored,
-                        folds,
-                        work,
-                        attempts,
-                    )?;
-                    path.pop();
-                    path.pop();
+                    inspect_branch(0, &sub_params, optional)?;
                 }
                 "Unfold" => {
                     let count = &facts[op.args[0] as usize];
                     let initial = &facts[op.args[1] as usize];
-                    let body = &op.branches[0];
-                    path.push(idx);
-                    path.push(0);
                     if op.ty.as_ref() == Some(&Type::Nat) {
                         if count.length.is_none() || count.length == Some(1) {
-                            let _ = inspect(
-                                &body.plan,
-                                &[Fact::default()],
-                                path,
-                                optional,
-                                can_fold,
-                                limit,
-                                max_ops,
-                                work_limit,
-                                stored,
-                                folds,
-                                work,
-                                attempts,
-                            )?;
+                            inspect_branch(0, &[Fact::default()], optional)?;
                         }
                         if let Some(clen) = count.length {
                             let mut state = initial.clone();
@@ -491,20 +439,7 @@ pub fn finish_inner(
                                 None
                             };
                             for k in 1..clen {
-                                state = inspect(
-                                    &body.plan,
-                                    &[state],
-                                    path,
-                                    optional,
-                                    can_fold,
-                                    limit,
-                                    max_ops,
-                                    work_limit,
-                                    stored,
-                                    folds,
-                                    work,
-                                    attempts,
-                                )?;
+                                state = inspect_branch(0, &[state], optional)?;
                                 longest = match (longest, state.length) {
                                     (Some(a), Some(b)) => Some(a.max(b)),
                                     _ => None,
@@ -519,20 +454,7 @@ pub fn finish_inner(
                             };
                         }
                     } else {
-                        let _ = inspect(
-                            &body.plan,
-                            &[Fact::default()],
-                            path,
-                            optional,
-                            can_fold,
-                            limit,
-                            max_ops,
-                            work_limit,
-                            stored,
-                            folds,
-                            work,
-                            attempts,
-                        )?;
+                        inspect_branch(0, &[Fact::default()], optional)?;
                         if let (Some(cc), Some(ic)) = (&count.coords, &initial.coords) {
                             if cc.len() == 1 {
                                 let mut k = cc[0];
@@ -563,20 +485,7 @@ pub fn finish_inner(
                                 } else {
                                     let mut cur = initial.clone();
                                     for _ in 0..k {
-                                        cur = inspect(
-                                            &body.plan,
-                                            &[cur],
-                                            path,
-                                            true,
-                                            can_fold,
-                                            limit,
-                                            max_ops,
-                                            work_limit,
-                                            stored,
-                                            folds,
-                                            work,
-                                            attempts,
-                                        )?;
+                                        cur = inspect_branch(0, &[cur], true)?;
                                         if cur.coords.is_none() {
                                             break;
                                         }
@@ -586,8 +495,6 @@ pub fn finish_inner(
                             }
                         }
                     }
-                    path.pop();
-                    path.pop();
                 }
                 _ => {}
             }
@@ -662,13 +569,13 @@ pub fn finish_inner(
         return Ok(raw);
     }
 
-    let mut all_bufs = stored;
+    let mut all_bufs: SmallSet<String> = stored.into_iter().map(|(name, _)| name).collect();
     let mut folded_order: Vec<Buffer> = Vec::new();
     fn prune_scope(
         plan: &[Op],
         path: &mut Vec<usize>,
         folds: &SmallMap<OpPath, Vec<u64>>,
-        all_bufs: &mut SmallMap<String, Buffer>,
+        all_bufs: &mut SmallSet<String>,
         folded_order: &mut Vec<Buffer>,
     ) -> Vec<Op> {
         let mut live: SmallSet<usize> = SmallSet::new();
@@ -706,8 +613,8 @@ pub fn finish_inner(
                     shape: original.shape.clone(),
                     entries,
                 };
-                folded_order.push(buf.clone());
-                all_bufs.insert(name.clone(), buf);
+                folded_order.push(buf);
+                all_bufs.insert(name.clone());
                 let mut op =
                     Op::simple("ConstTensor", Vec::new(), original.shape.clone()).with_buf(name);
                 op.ty = original.ty.clone();
@@ -753,23 +660,21 @@ pub fn finish_inner(
     collect_bufs(&new_plan, &mut used_names);
 
     let mut total_elems: u64 = 0;
-    let mut new_bufs: Vec<Buffer> = Vec::new();
     let mut seen_buf: SmallSet<String> = SmallSet::new();
-    for b in &raw.buffers {
+    for b in raw.buffers.iter().chain(&folded_order) {
         if used_names.contains(&b.name) && seen_buf.insert(b.name.clone()) {
             total_elems = total_elems.saturating_add(checked_prod_u64(&b.shape)?);
-            new_bufs.push(b.clone());
-        }
-    }
-    for b in &folded_order {
-        if used_names.contains(&b.name) && seen_buf.insert(b.name.clone()) {
-            total_elems = total_elems.saturating_add(checked_prod_u64(&b.shape)?);
-            new_bufs.push(b.clone());
         }
     }
     if total_elems > dense {
         return Ok(raw);
     }
+    let new_bufs = raw
+        .buffers
+        .into_iter()
+        .chain(folded_order)
+        .filter(|b| seen_buf.remove(&b.name))
+        .collect();
     let optimized = Layout {
         plan: new_plan,
         buffers: new_bufs,

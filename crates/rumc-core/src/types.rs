@@ -132,7 +132,7 @@ impl Type {
         }
         if let Type::Fun(a, r) = self {
             if let (Some(ra), Some(rr)) = (leaf(a), leaf(r)) {
-                return mul_dim(ra?, rr?);
+                return mul_dim_for(self, ra?, rr?);
             }
         }
         let mut total: u64 = 1;
@@ -151,10 +151,10 @@ impl Type {
                     ));
                 }
                 Type::Bool => {
-                    total = mul_dim(total, 2)?;
+                    total = mul_dim_for(self, total, 2)?;
                 }
                 Type::Vec(size) => {
-                    total = mul_dim(total, *size as u64)?;
+                    total = mul_dim_for(self, total, *size as u64)?;
                 }
             }
         }
@@ -176,15 +176,19 @@ impl Type {
                     i64::try_from(rd).map_err(|_| {
                         RumError::layout(
                             "R0401",
-                            crate::diag::diag_msg!("dimension for {self} exceeds i64"),
-                            "Factor the type.",
+                            crate::diag::diag_msg!(
+                                "dimension overflow for type {self}: product {rd} exceeds i64"
+                            ),
+                            "Factor the type into smaller components.",
                         )
                     })?,
                     i64::try_from(ad).map_err(|_| {
                         RumError::layout(
                             "R0401",
-                            crate::diag::diag_msg!("dimension for {self} exceeds i64"),
-                            "Factor the type.",
+                            crate::diag::diag_msg!(
+                                "dimension overflow for type {self}: product {ad} exceeds i64"
+                            ),
+                            "Factor the type into smaller components.",
                         )
                     })?,
                 ])
@@ -462,9 +466,39 @@ pub fn dim_expr(ty: &Type, nat_slot: Option<usize>) -> Result<DimExpr, RumError>
     }
 }
 
+#[cfg(not(kani))]
+fn overflow_dim_err(ty_desc: &str, acc: u64, factor: u64) -> RumError {
+    let product = (acc as u128) * (factor as u128);
+    RumError::layout(
+        "R0401",
+        format!("dimension overflow for type {ty_desc}: product {product} exceeds u64"),
+        "Factor the type into smaller components.",
+    )
+}
+
+#[cfg(kani)]
+use crate::kani_support::overflow_dim_err;
+
+fn mul_dim_for(ty: &Type, acc: u64, factor: u64) -> Result<u64, RumError> {
+    match acc.checked_mul(factor) {
+        Some(v) => Ok(v),
+        None => {
+            #[cfg(not(kani))]
+            {
+                Err(overflow_dim_err(&format!("{ty}"), acc, factor))
+            }
+            #[cfg(kani)]
+            {
+                let _ = ty;
+                Err(overflow_dim_err("", acc, factor))
+            }
+        }
+    }
+}
+
 fn mul_dim(acc: u64, factor: u64) -> Result<u64, RumError> {
     acc.checked_mul(factor)
-        .ok_or_else(|| RumError::layout("R0401", "dimension exceeds u64", "Factor the type."))
+        .ok_or_else(|| overflow_dim_err("dimension", acc, factor))
 }
 
 fn eval_atom(atom: DimAtom, lens: &[u64]) -> Result<u64, RumError> {
@@ -497,15 +531,28 @@ pub fn numel(shape: &[i64]) -> Result<u64, RumError> {
 }
 
 /// Format a type shape product into u64 with checked arithmetic.
+#[cfg(not(kani))]
+fn overflow_shape_err(shape: &[i64], acc: u64, factor: u64) -> RumError {
+    let product = (acc as u128) * (factor as u128);
+    RumError::layout(
+        "R0401",
+        format!("dimension overflow for shape {shape:?}: product {product} exceeds u64"),
+        "Factor the type into smaller components.",
+    )
+}
+
+#[cfg(kani)]
+use crate::kani_support::overflow_shape_err;
+
 pub fn checked_prod_u64(shape: &[i64]) -> Result<u64, RumError> {
     let mut acc: u64 = 1;
     for &d in shape {
         let ud = u64::try_from(d).map_err(|_| {
             RumError::layout("R0401", "negative dimension in shape", "Factor the type.")
         })?;
-        acc = acc.checked_mul(ud).ok_or_else(|| {
-            RumError::layout("R0401", "shape product exceeds u64", "Factor the type.")
-        })?;
+        acc = acc
+            .checked_mul(ud)
+            .ok_or_else(|| overflow_shape_err(shape, acc, ud))?;
     }
     Ok(acc)
 }

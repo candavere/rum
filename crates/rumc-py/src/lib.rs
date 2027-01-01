@@ -30,95 +30,50 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const PY_PACKAGE_VERSION: &str = "0.1.0.dev0";
 
 fn rum_err_to_py(py: Python<'_>, err: RumError) -> PyErr {
-    let rum_errors = match py.import("rumc.errors") {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let rum_frontend = match py.import("rumc.frontend") {
-        Ok(m) => m,
-        Err(e) => return e,
-    };
-    let span_obj = match err.span() {
-        Some(s) => match span_to_py(py, s, &rum_frontend) {
-            Ok(o) => o,
-            Err(e) => return e,
-        },
-        None => py.None().into_bound(py),
-    };
-    if err.is_ir_violation() {
-        let ir_violation = match rum_frontend.getattr("IrViolation") {
-            Ok(c) => c,
-            Err(e) => return e,
+    let converted = (|| -> PyResult<PyErr> {
+        let rum_errors = py.import("rumc.errors")?;
+        let rum_frontend = py.import("rumc.frontend")?;
+        let span_obj = match err.span() {
+            Some(s) => span_to_py(py, s, &rum_frontend)?,
+            None => py.None().into_bound(py),
         };
-        let node_cls = match rum_frontend.getattr("Node") {
-            Ok(c) => c,
-            Err(e) => return e,
+        let exception = if err.is_ir_violation() {
+            let ir_violation = rum_frontend.getattr("IrViolation")?;
+            let node_cls = rum_frontend.getattr("Node")?;
+            let nid = err.violation_node_id().unwrap_or(0);
+            let msg = err
+                .message()
+                .strip_prefix(&format!("node {nid}: "))
+                .unwrap_or_else(|| err.message());
+            let bool_ty = rum_frontend.getattr("BOOL")?;
+            let dummy_node = node_cls.call1((nid, "Var", bool_ty, PyTuple::empty(py), span_obj))?;
+            ir_violation.call1((dummy_node, msg))?
+        } else {
+            let (cls, related) = if err.span().is_some()
+                && (err.code().starts_with("R00")
+                    || err.code().starts_with("R01")
+                    || err.code().starts_with("R02"))
+            {
+                let cls = rum_frontend.getattr("Diagnostic")?;
+                let related = err
+                    .related()
+                    .iter()
+                    .map(|s| span_to_py(py, s, &rum_frontend))
+                    .collect::<PyResult<Vec<_>>>()?;
+                (cls, PyTuple::new(py, related)?)
+            } else {
+                (rum_errors.getattr("RumError")?, PyTuple::empty(py))
+            };
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("related", related)?;
+            cls.call(
+                (err.code(), err.message(), span_obj, err.hint()),
+                Some(&kwargs),
+            )?
         };
-        let nid = err.violation_node_id().unwrap_or(0);
-        let msg = err
-            .message()
-            .strip_prefix(&format!("node {nid}: "))
-            .unwrap_or_else(|| err.message());
-        let bool_ty = match rum_frontend.getattr("BOOL") {
-            Ok(b) => b,
-            Err(e) => return e,
-        };
-        let dummy_node = match node_cls.call1((nid, "Var", bool_ty, PyTuple::empty(py), span_obj)) {
-            Ok(n) => n,
-            Err(e) => return e,
-        };
-        match ir_violation.call1((dummy_node, msg)) {
-            Ok(exc) => PyErr::from_value(exc),
-            Err(e) => e,
-        }
-    } else if err.span().is_some()
-        && (err.code().starts_with("R00")
-            || err.code().starts_with("R01")
-            || err.code().starts_with("R02"))
-    {
-        let diag_cls = match rum_frontend.getattr("Diagnostic") {
-            Ok(c) => c,
-            Err(e) => return e,
-        };
-        let mut rel_vec = Vec::with_capacity(err.related().len());
-        for s in err.related() {
-            match span_to_py(py, s, &rum_frontend) {
-                Ok(o) => rel_vec.push(o),
-                Err(e) => return e,
-            }
-        }
-        let rel_tuple = match PyTuple::new(py, rel_vec) {
-            Ok(t) => t,
-            Err(e) => return e,
-        };
-        let kwargs = PyDict::new(py);
-        if let Err(e) = kwargs.set_item("related", rel_tuple) {
-            return e;
-        }
-        match diag_cls.call(
-            (err.code(), err.message(), span_obj, err.hint()),
-            Some(&kwargs),
-        ) {
-            Ok(exc) => PyErr::from_value(exc),
-            Err(e) => e,
-        }
-    } else {
-        let err_cls = match rum_errors.getattr("RumError") {
-            Ok(c) => c,
-            Err(e) => return e,
-        };
-        let kwargs = PyDict::new(py);
-        if let Err(e) = kwargs.set_item("related", PyTuple::empty(py)) {
-            return e;
-        }
-        match err_cls.call(
-            (err.code(), err.message(), span_obj, err.hint()),
-            Some(&kwargs),
-        ) {
-            Ok(exc) => PyErr::from_value(exc),
-            Err(e) => e,
-        }
-    }
+        Ok(PyErr::from_value(exception))
+    })();
+    converted.unwrap_or_else(|e| e)
 }
 
 fn exact_int_i64(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
@@ -156,35 +111,16 @@ fn span_from_py(obj: &Bound<'_, PyAny>) -> Result<Span, RumError> {
         .getattr("filename")
         .and_then(|v| v.extract::<String>())
         .unwrap_or_default();
+    let invalid = |message| RumError::ir_violation(0, Span::new(filename.clone(), 0, 0), message);
     let start_obj = obj.getattr("start").ok();
     let end_obj = obj.getattr("end").ok();
     let (Some(so), Some(eo)) = (start_obj, end_obj) else {
-        return Err(RumError::ir_violation(
-            0,
-            Span::new(filename, 0, 0),
-            "invalid span",
-        ));
+        return Err(invalid("invalid span"));
     };
-    let Ok(start) = exact_int_i64(&so) else {
-        return Err(RumError::ir_violation(
-            0,
-            Span::new(filename, 0, 0),
-            "span outside source",
-        ));
-    };
-    let Ok(end) = exact_int_i64(&eo) else {
-        return Err(RumError::ir_violation(
-            0,
-            Span::new(filename, 0, 0),
-            "span outside source",
-        ));
-    };
+    let start = exact_int_i64(&so).map_err(|_| invalid("span outside source"))?;
+    let end = exact_int_i64(&eo).map_err(|_| invalid("span outside source"))?;
     if start < 0 || end < 0 {
-        return Err(RumError::ir_violation(
-            0,
-            Span::new(filename, 0, 0),
-            "span outside source",
-        ));
+        return Err(invalid("span outside source"));
     }
     Ok(Span::new(filename, start as usize, end as usize))
 }
@@ -624,23 +560,18 @@ fn validate_ctx_tuple(
 }
 
 fn typed_from_py(obj: &Bound<'_, PyAny>) -> Result<(TypedProgram, HashMap<u32, usize>), RumError> {
-    let name: String = obj
-        .getattr("name")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("invalid TypedProgram.name"))?;
+    let name: String = lir_field(obj, "name", "invalid TypedProgram.name", |v| v.extract())?;
     let root_ty = type_from_py(
         &obj.getattr("ty")
             .map_err(|_| RumError::lir_violation("missing TypedProgram.ty"))?,
     )
     .map_err(|e| RumError::lir_violation(e.to_string()))?;
-    let source: String = obj
-        .getattr("source")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("invalid TypedProgram.source"))?;
-    let filename: String = obj
-        .getattr("filename")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("invalid TypedProgram.filename"))?;
+    let source: String = lir_field(obj, "source", "invalid TypedProgram.source", |v| {
+        v.extract()
+    })?;
+    let filename: String = lir_field(obj, "filename", "invalid TypedProgram.filename", |v| {
+        v.extract()
+    })?;
     let root_obj = obj
         .getattr("root")
         .map_err(|_| RumError::lir_violation("missing TypedProgram.root"))?;
@@ -719,62 +650,37 @@ fn typed_from_py(obj: &Bound<'_, PyAny>) -> Result<(TypedProgram, HashMap<u32, u
                     }
                     continue;
                 }
-                let kind_str: String =
-                    cur.getattr("kind").and_then(|v| v.extract()).map_err(|_| {
-                        RumError::ir_violation(
-                            orig_id,
-                            span.clone(),
-                            "unknown node kind or wrong arity",
-                        )
-                    })?;
-                let kind = TirKind::parse(&kind_str).ok_or_else(|| {
-                    RumError::ir_violation(
-                        orig_id,
-                        span.clone(),
-                        "unknown node kind or wrong arity",
-                    )
-                })?;
-                let ty =
-                    type_from_py(&cur.getattr("ty").map_err(|_| {
-                        RumError::ir_violation(orig_id, span.clone(), "invalid type")
-                    })?)
-                    .map_err(|_| RumError::ir_violation(orig_id, span.clone(), "invalid type"))?;
-                let ctx_obj = cur
-                    .getattr("ctx")
-                    .map_err(|_| RumError::ir_violation(orig_id, span.clone(), "invalid ctx"))?;
+                let invalid = |msg| RumError::ir_violation(orig_id, span.clone(), msg);
+                let kind_str: String = cur
+                    .getattr("kind")
+                    .and_then(|v| v.extract())
+                    .map_err(|_| invalid("unknown node kind or wrong arity"))?;
+                let kind = TirKind::parse(&kind_str)
+                    .ok_or_else(|| invalid("unknown node kind or wrong arity"))?;
+                let ty = type_from_py(&cur.getattr("ty").map_err(|_| invalid("invalid type"))?)
+                    .map_err(|_| invalid("invalid type"))?;
+                let ctx_obj = cur.getattr("ctx").map_err(|_| invalid("invalid ctx"))?;
                 let ctx_vec = validate_ctx_tuple(&ctx_obj, orig_id, &span)?;
-                let binder_obj = cur
-                    .getattr("binder")
-                    .map_err(|_| RumError::ir_violation(orig_id, span.clone(), "bad binder"))?;
-                let binder =
-                    if binder_obj.is_none() {
-                        None
-                    } else {
-                        Some(exact_int_u32(&binder_obj).map_err(|_| {
-                            RumError::ir_violation(orig_id, span.clone(), "bad binder")
-                        })?)
-                    };
-                let name_obj = cur
-                    .getattr("name")
-                    .map_err(|_| RumError::ir_violation(orig_id, span.clone(), "bad name"))?;
-                let node_name =
-                    if name_obj.is_none() {
-                        None
-                    } else {
-                        Some(name_obj.extract::<String>().map_err(|_| {
-                            RumError::ir_violation(orig_id, span.clone(), "bad name")
-                        })?)
-                    };
+                let binder_obj = cur.getattr("binder").map_err(|_| invalid("bad binder"))?;
+                let binder = if binder_obj.is_none() {
+                    None
+                } else {
+                    Some(exact_int_u32(&binder_obj).map_err(|_| invalid("bad binder"))?)
+                };
+                let name_obj = cur.getattr("name").map_err(|_| invalid("bad name"))?;
+                let node_name = if name_obj.is_none() {
+                    None
+                } else {
+                    Some(
+                        name_obj
+                            .extract::<String>()
+                            .map_err(|_| invalid("bad name"))?,
+                    )
+                };
                 let children: Vec<Bound<'_, PyAny>> = cur
                     .getattr("children")
                     .and_then(|v| v.extract())
-                    .map_err(|_| {
-                        RumError::ir_violation(
-                            orig_id,
-                            span.clone(),
-                            "unknown node kind or wrong arity",
-                        )
-                    })?;
+                    .map_err(|_| invalid("unknown node kind or wrong arity"))?;
                 active_ptrs.insert(ptr);
                 py_id_to_ptr.insert(orig_id, ptr);
                 let ty_id = types.intern(ty);
@@ -916,11 +822,7 @@ fn slot_to_py<'py>(
 fn slot_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Slot> {
     let name: String = obj.getattr("name")?.extract()?;
     let ty = type_from_py(&obj.getattr("ty")?)?;
-    let shape_obj: Vec<Bound<'_, PyAny>> = obj.getattr("shape")?.extract()?;
-    let mut shape = Vec::with_capacity(shape_obj.len());
-    for d in &shape_obj {
-        shape.push(exact_int_i64(d)?);
-    }
+    let shape = sequence(&obj.getattr("shape")?, exact_int_i64)?;
     Ok(Slot { name, ty, shape })
 }
 
@@ -938,37 +840,39 @@ fn buffer_to_py<'py>(
     cls.call1((b.name.as_str(), shape, PyTuple::new(py, entries)?))
 }
 
+fn lir_field<'py, T>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    error: &'static str,
+    parse: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> Result<T, RumError> {
+    obj.getattr(name)
+        .and_then(|v| parse(&v))
+        .map_err(|_| RumError::lir_violation(error))
+}
+
+fn sequence<'py, T>(
+    obj: &Bound<'py, PyAny>,
+    parse: impl FnMut(&Bound<'py, PyAny>) -> PyResult<T>,
+) -> PyResult<Vec<T>> {
+    let items: Vec<Bound<'py, PyAny>> = obj.extract()?;
+    items.iter().map(parse).collect()
+}
+
 fn buffer_from_py(obj: &Bound<'_, PyAny>) -> Result<Buffer, RumError> {
-    let name: String = obj
-        .getattr("name")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("bad buffer metadata"))?;
-    let shape_items: Vec<Bound<'_, PyAny>> = obj
-        .getattr("shape")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("bad buffer metadata"))?;
-    let mut shape = Vec::with_capacity(shape_items.len());
-    for d in &shape_items {
-        shape.push(exact_int_i64(d).map_err(|_| RumError::lir_violation("bad buffer metadata"))?);
-    }
-    let entry_items: Vec<Bound<'_, PyAny>> = obj
-        .getattr("entries")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("bad sparse entries"))?;
-    let mut entries = Vec::with_capacity(entry_items.len());
-    for item in &entry_items {
-        let pair: Vec<Bound<'_, PyAny>> = item
-            .extract()
-            .map_err(|_| RumError::lir_violation("bad sparse entries"))?;
-        if pair.len() != 2 {
-            return Err(RumError::lir_violation("bad sparse entries"));
-        }
-        let i =
-            exact_int_u64(&pair[0]).map_err(|_| RumError::lir_violation("bad sparse entries"))?;
-        let v =
-            exact_int_u64(&pair[1]).map_err(|_| RumError::lir_violation("bad sparse entries"))?;
-        entries.push((i, v));
-    }
+    let name = lir_field(obj, "name", "bad buffer metadata", |v| v.extract())?;
+    let shape = lir_field(obj, "shape", "bad buffer metadata", |v| {
+        sequence(v, exact_int_i64)
+    })?;
+    let entries = lir_field(obj, "entries", "bad sparse entries", |v| {
+        sequence(v, |item| {
+            let pair: Vec<Bound<'_, PyAny>> = item.extract()?;
+            if pair.len() != 2 {
+                return Err(PyValueError::new_err("bad sparse entries"));
+            }
+            Ok((exact_int_u64(&pair[0])?, exact_int_u64(&pair[1])?))
+        })
+    })?;
     Ok(Buffer {
         name,
         shape,
@@ -1058,31 +962,11 @@ fn op_to_py<'py>(
 }
 
 fn op_from_py(root_obj: &Bound<'_, PyAny>) -> Result<Op, RumError> {
-    struct OpMeta {
-        tag: String,
-        args: Vec<i64>,
-        shape: Vec<i64>,
-        slot: i64,
-        index: i64,
-        buf: String,
-        spec: String,
-        ty: Option<Type>,
-        columns: Vec<u64>,
-        rows: Vec<Vec<u64>>,
-        spine: i64,
-        cycle: i64,
-        num_branches: usize,
-    }
-    struct RegMeta {
-        params: Vec<Slot>,
-        result: i64,
-        num_ops: usize,
-    }
     enum Task<'py> {
         VisitOp(Bound<'py, PyAny>),
-        BuildOp(OpMeta),
+        BuildOp(Op, usize),
         VisitRegion(Bound<'py, PyAny>),
-        BuildRegion(RegMeta),
+        BuildRegion(Region, usize),
     }
     enum Val {
         Op(Op),
@@ -1093,51 +977,20 @@ fn op_from_py(root_obj: &Bound<'_, PyAny>) -> Result<Op, RumError> {
     while let Some(task) = tasks.pop() {
         match task {
             Task::VisitOp(obj) => {
-                let tag: String = obj
-                    .getattr("tag")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("bad op tag"))?;
-                let arg_items: Vec<Bound<'_, PyAny>> = obj
-                    .getattr("args")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("bad reference"))?;
-                let mut args = Vec::with_capacity(arg_items.len());
-                for a in &arg_items {
-                    args.push(
-                        exact_int_i64(a).map_err(|_| RumError::lir_violation("bad reference"))?,
-                    );
-                }
-                let shape_items: Vec<Bound<'_, PyAny>> = obj
-                    .getattr("shape")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("bad shape"))?;
-                let mut shape = Vec::with_capacity(shape_items.len());
-                for d in &shape_items {
-                    shape.push(exact_int_i64(d).map_err(|_| RumError::lir_violation("bad shape"))?);
-                }
+                let tag: String = lir_field(&obj, "tag", "bad op tag", |v| v.extract())?;
+                let args = lir_field(&obj, "args", "bad reference", |v| {
+                    sequence(v, exact_int_i64)
+                })?;
+                let shape = lir_field(&obj, "shape", "bad shape", |v| sequence(v, exact_int_i64))?;
                 let slot_err = if tag == "Hole" {
                     "bad hole index"
                 } else {
                     "bad slot"
                 };
-                let slot = exact_int_i64(
-                    &obj.getattr("slot")
-                        .map_err(|_| RumError::lir_violation(slot_err))?,
-                )
-                .map_err(|_| RumError::lir_violation(slot_err))?;
-                let index = exact_int_i64(
-                    &obj.getattr("index")
-                        .map_err(|_| RumError::lir_violation("bad index"))?,
-                )
-                .map_err(|_| RumError::lir_violation("bad index"))?;
-                let buf: String = obj
-                    .getattr("buf")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("unexpected op metadata"))?;
-                let spec: String = obj
-                    .getattr("spec")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("unexpected op metadata"))?;
+                let slot = lir_field(&obj, "slot", slot_err, exact_int_i64)?;
+                let index = lir_field(&obj, "index", "bad index", exact_int_i64)?;
+                let buf = lir_field(&obj, "buf", "unexpected op metadata", |v| v.extract())?;
+                let spec = lir_field(&obj, "spec", "unexpected op metadata", |v| v.extract())?;
                 let ty_obj = obj
                     .getattr("ty")
                     .map_err(|_| RumError::lir_violation("unexpected op metadata"))?;
@@ -1149,140 +1002,75 @@ fn op_from_py(root_obj: &Bound<'_, PyAny>) -> Result<Op, RumError> {
                             .map_err(|_| RumError::lir_violation("bad op type"))?,
                     )
                 };
-                let branch_items: Vec<Bound<'_, PyAny>> = obj
-                    .getattr("branches")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("unexpected op metadata"))?;
-                let col_items: Vec<Bound<'_, PyAny>> = obj
-                    .getattr("columns")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("invalid static contraction"))?;
-                let mut columns = Vec::with_capacity(col_items.len());
-                for c in &col_items {
-                    columns.push(
-                        exact_int_u64(c)
-                            .map_err(|_| RumError::lir_violation("invalid static contraction"))?,
-                    );
-                }
-                let row_items: Vec<Bound<'_, PyAny>> = obj
-                    .getattr("rows")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("invalid factored contraction axes"))?;
-                let mut rows = Vec::with_capacity(row_items.len());
-                for r in &row_items {
-                    let v_items: Vec<Bound<'_, PyAny>> = r.extract().map_err(|_| {
-                        RumError::lir_violation("invalid factored contraction axes")
-                    })?;
-                    let mut row = Vec::with_capacity(v_items.len());
-                    for v in &v_items {
-                        row.push(exact_int_u64(v).map_err(|_| {
-                            RumError::lir_violation("invalid factored contraction axes")
-                        })?);
-                    }
-                    rows.push(row);
-                }
-                let spine = exact_int_i64(
-                    &obj.getattr("spine")
-                        .map_err(|_| RumError::lir_violation("unexpected op metadata"))?,
-                )
-                .map_err(|_| RumError::lir_violation("unexpected op metadata"))?;
-                let cycle = exact_int_i64(
-                    &obj.getattr("cycle")
-                        .map_err(|_| RumError::lir_violation("unexpected op metadata"))?,
-                )
-                .map_err(|_| RumError::lir_violation("unexpected op metadata"))?;
-                let num_branches = branch_items.len();
-                tasks.push(Task::BuildOp(OpMeta {
-                    tag,
-                    args,
-                    shape,
-                    slot,
-                    index,
-                    buf,
-                    spec,
-                    ty,
-                    columns,
-                    rows,
-                    spine,
-                    cycle,
-                    num_branches,
-                }));
-                for b in branch_items.into_iter().rev() {
-                    tasks.push(Task::VisitRegion(b));
-                }
+                let branch_items: Vec<Bound<'_, PyAny>> =
+                    lir_field(&obj, "branches", "unexpected op metadata", |v| v.extract())?;
+                let columns = lir_field(&obj, "columns", "invalid static contraction", |v| {
+                    sequence(v, exact_int_u64)
+                })?;
+                let rows = lir_field(&obj, "rows", "invalid factored contraction axes", |v| {
+                    sequence(v, |row| sequence(row, exact_int_u64))
+                })?;
+                let spine = lir_field(&obj, "spine", "unexpected op metadata", exact_int_i64)?;
+                let cycle = lir_field(&obj, "cycle", "unexpected op metadata", exact_int_i64)?;
+                tasks.push(Task::BuildOp(
+                    Op {
+                        tag,
+                        args,
+                        shape,
+                        slot,
+                        index,
+                        buf,
+                        spec,
+                        ty,
+                        branches: Vec::with_capacity(branch_items.len()),
+                        columns,
+                        rows,
+                        spine,
+                        cycle,
+                    },
+                    branch_items.len(),
+                ));
+                tasks.extend(branch_items.into_iter().rev().map(Task::VisitRegion));
             }
-            Task::BuildOp(m) => {
-                let start = vals.len() - m.num_branches;
-                let mut branches = Vec::with_capacity(m.num_branches);
-                for v in vals.drain(start..) {
-                    if let Val::Region(r) = v {
-                        branches.push(r);
-                    } else {
+            Task::BuildOp(mut op, n) => {
+                for val in vals.drain(vals.len() - n..) {
+                    let Val::Region(region) = val else {
                         return Err(RumError::lir_violation("expected Region"));
-                    }
+                    };
+                    op.branches.push(region);
                 }
-                vals.push(Val::Op(Op {
-                    tag: m.tag,
-                    args: m.args,
-                    shape: m.shape,
-                    slot: m.slot,
-                    index: m.index,
-                    buf: m.buf,
-                    spec: m.spec,
-                    ty: m.ty,
-                    branches,
-                    columns: m.columns,
-                    rows: m.rows,
-                    spine: m.spine,
-                    cycle: m.cycle,
-                }));
+                vals.push(Val::Op(op));
             }
             Task::VisitRegion(obj) => {
-                let param_items: Vec<Bound<'_, PyAny>> = obj
-                    .getattr("params")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("invalid region params"))?;
-                let mut params = Vec::with_capacity(param_items.len());
-                for p in &param_items {
-                    params.push(
-                        slot_from_py(p)
-                            .map_err(|_| RumError::lir_violation("invalid region param"))?,
-                    );
-                }
-                let plan_items: Vec<Bound<'_, PyAny>> = obj
-                    .getattr("plan")
-                    .and_then(|v| v.extract())
-                    .map_err(|_| RumError::lir_violation("invalid region plan"))?;
-                let result = exact_int_i64(
-                    &obj.getattr("result")
-                        .map_err(|_| RumError::lir_violation("invalid result reference"))?,
-                )
-                .map_err(|_| RumError::lir_violation("invalid result reference"))?;
-                let num_ops = plan_items.len();
-                tasks.push(Task::BuildRegion(RegMeta {
-                    params,
-                    result,
-                    num_ops,
-                }));
-                for op in plan_items.into_iter().rev() {
-                    tasks.push(Task::VisitOp(op));
-                }
+                let param_items: Vec<Bound<'_, PyAny>> =
+                    lir_field(&obj, "params", "invalid region params", |v| v.extract())?;
+                let params = param_items
+                    .iter()
+                    .map(|p| {
+                        slot_from_py(p).map_err(|_| RumError::lir_violation("invalid region param"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let plan_items: Vec<Bound<'_, PyAny>> =
+                    lir_field(&obj, "plan", "invalid region plan", |v| v.extract())?;
+                let result = lir_field(&obj, "result", "invalid result reference", exact_int_i64)?;
+                tasks.push(Task::BuildRegion(
+                    Region {
+                        params,
+                        plan: Vec::with_capacity(plan_items.len()),
+                        result,
+                    },
+                    plan_items.len(),
+                ));
+                tasks.extend(plan_items.into_iter().rev().map(Task::VisitOp));
             }
-            Task::BuildRegion(m) => {
-                let start = vals.len() - m.num_ops;
-                let mut plan = Vec::with_capacity(m.num_ops);
-                for v in vals.drain(start..) {
-                    if let Val::Op(o) = v {
-                        plan.push(o);
-                    } else {
+            Task::BuildRegion(mut region, n) => {
+                for val in vals.drain(vals.len() - n..) {
+                    let Val::Op(op) = val else {
                         return Err(RumError::lir_violation("expected Op"));
-                    }
+                    };
+                    region.plan.push(op);
                 }
-                vals.push(Val::Region(Region {
-                    params: m.params,
-                    plan,
-                    result: m.result,
-                }));
+                vals.push(Val::Region(region));
             }
         }
     }
@@ -1333,63 +1121,34 @@ fn layout_to_py<'py>(
 }
 
 fn layout_from_py(obj: &Bound<'_, PyAny>) -> Result<Layout, RumError> {
-    let version = exact_int_u32(
-        &obj.getattr("version")
-            .map_err(|_| RumError::lir_violation("unknown layout"))?,
-    )
-    .map_err(|_| RumError::lir_violation("unknown layout"))?;
-    let input_items: Vec<Bound<'_, PyAny>> = obj
-        .getattr("inputs")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("incorrect signature"))?;
-    let mut inputs = Vec::with_capacity(input_items.len());
-    for s in &input_items {
-        inputs.push(slot_from_py(s).map_err(|_| RumError::lir_violation("incorrect signature"))?);
-    }
-    let output = slot_from_py(
-        &obj.getattr("output")
-            .map_err(|_| RumError::lir_violation("incorrect signature"))?,
-    )
-    .map_err(|_| RumError::lir_violation("incorrect signature"))?;
-    let buf_items: Vec<Bound<'_, PyAny>> = obj
-        .getattr("buffers")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("bad buffer metadata"))?;
-    let mut buffers = Vec::with_capacity(buf_items.len());
-    for b in &buf_items {
-        buffers.push(buffer_from_py(b)?);
-    }
-    let plan_items: Vec<Bound<'_, PyAny>> = obj
-        .getattr("plan")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("missing Output"))?;
-    let mut plan = Vec::with_capacity(plan_items.len());
-    for op in &plan_items {
-        plan.push(op_from_py(op)?);
-    }
-    let hole_items: Vec<Bound<'_, PyAny>> = obj
-        .getattr("holes")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("invalid or duplicate hole signature"))?;
-    let mut holes = Vec::with_capacity(hole_items.len());
-    for h in &hole_items {
-        holes.push(
-            hole_from_py(h)
-                .map_err(|_| RumError::lir_violation("invalid or duplicate hole signature"))?,
-        );
-    }
-    let hash: String = obj
-        .getattr("hash")
-        .and_then(|v| v.extract())
-        .map_err(|_| RumError::lir_violation("content hash mismatch"))?;
-    let nat_sup_obj = obj
-        .getattr("nat_output_support")
-        .map_err(|_| RumError::lir_violation("invalid layout"))?;
-    let nat_output_support = if nat_sup_obj.is_none() {
-        None
-    } else {
-        Some(exact_int_u64(&nat_sup_obj).map_err(|_| RumError::lir_violation("invalid layout"))?)
-    };
+    let version = lir_field(obj, "version", "unknown layout", exact_int_u32)?;
+    let inputs = lir_field(obj, "inputs", "incorrect signature", |v| {
+        sequence(v, slot_from_py)
+    })?;
+    let output = lir_field(obj, "output", "incorrect signature", slot_from_py)?;
+    let buf_items: Vec<Bound<'_, PyAny>> =
+        lir_field(obj, "buffers", "bad buffer metadata", |v| v.extract())?;
+    let buffers = buf_items
+        .iter()
+        .map(buffer_from_py)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan_items: Vec<Bound<'_, PyAny>> =
+        lir_field(obj, "plan", "missing Output", |v| v.extract())?;
+    let plan = plan_items
+        .iter()
+        .map(op_from_py)
+        .collect::<Result<Vec<_>, _>>()?;
+    let holes = lir_field(obj, "holes", "invalid or duplicate hole signature", |v| {
+        sequence(v, hole_from_py)
+    })?;
+    let hash = lir_field(obj, "hash", "content hash mismatch", |v| v.extract())?;
+    let nat_output_support = lir_field(obj, "nat_output_support", "invalid layout", |v| {
+        if v.is_none() {
+            Ok(None)
+        } else {
+            exact_int_u64(v).map(Some)
+        }
+    })?;
     Ok(Layout {
         version,
         inputs,

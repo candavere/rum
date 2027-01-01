@@ -274,3 +274,48 @@ def test_nested_state_update_rejected_without_mutating_caller():
         assert hole.calls == []
         good = link(DIRECT, {"h": History(False)})
         assert torch.equal(good(torch.ones(2)), torch.ones(2))
+
+
+@pytest.mark.parametrize("mode", ["as_is", "softmax"])
+def test_hole_reports_unsupported_device_at_runtime(mode):
+    class WrongDevice(nn.Module):
+        def forward(self, x):
+            # Link probes use two rows. Only a single example goes off device.
+            return x.to("meta") if x.shape[0] == 1 else x
+
+    src = """extern h : Vec[4] -> Vec[4]
+def g : Bool -> Vec[4] -> Vec[4] = fun b: Bool. fun x: Vec[4]. if b then h x else x"""
+    model = rumc.link(src, {"h": WrongDevice()}, bool_outputs=mode)
+    with pytest.raises(rumc.RumDeviceError) as err:
+        model(torch.tensor([1.0, 0.0]), torch.ones(4))
+    assert err.value.code == "R0702"
+    assert err.value.message == (
+        "hole h expected cpu torch.float32, found meta torch.float32; "
+        "supported devices: (cpu, cuda)"
+    )
+
+
+@pytest.mark.parametrize("mode", ["as_is", "softmax"])
+def test_hole_rejects_non_strided_output_at_runtime(mode):
+    class SparseSingle(nn.Module):
+        def forward(self, x):
+            return x.to_sparse() if x.shape[0] == 1 else x.t().contiguous().t()
+
+    src = """extern h : Vec[4] -> Vec[4]
+def g : Bool -> Vec[4] -> Vec[4] = fun b: Bool. fun x: Vec[4]. if b then h x else x"""
+    hole = SparseSingle()
+    model = rumc.link(src, {"h": hole}, bool_outputs=mode)
+    dense = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    strided = hole(dense)
+    assert strided.layout == torch.strided and not strided.is_contiguous()
+    selector = torch.tensor([[1.0, 0.0]]).expand(3, 2)
+    assert torch.equal(model(selector, dense), dense)
+
+    caught: Exception | None = None
+    try:
+        model(torch.tensor([1.0, 0.0]), torch.ones(4))
+    except (rumc.RumLinkError, RuntimeError) as exc:
+        caught = exc
+    assert isinstance(caught, rumc.RumLinkError), caught
+    assert caught.code == "R0704"
+    assert caught.message == "hole h expected a strided tensor, found torch.sparse_coo"

@@ -14,14 +14,7 @@ pub fn identity_plan_args() -> [i64; 1] {
 
 /// Check that every op argument index refers strictly to an earlier op.
 pub fn args_topo_ordered(op_index: usize, args: &[i64]) -> bool {
-    let mut k = 0;
-    while k < args.len() {
-        if args[k] < 0 || (args[k] as usize) >= op_index {
-            return false;
-        }
-        k += 1;
-    }
-    true
+    args.iter().all(|&a| a >= 0 && (a as usize) < op_index)
 }
 
 /// Emit a minimal topological identity plan reading slot 0 and outputting it.
@@ -74,27 +67,25 @@ fn make_layout_inner(
             "Use slack=0.",
         ));
     }
-    if !program.externs.is_empty() {
-        return lower_regions_and_finish_inner(
+    let regions = || {
+        lower_regions_and_finish_inner(
             program,
             cfg.max_dense_elems,
             cfg.max_plan_ops,
             cfg.max_nat_support,
             seal,
-        );
+        )
+    };
+    if !program.externs.is_empty() {
+        return regions();
     }
+    let mut stack = Vec::new();
     for ty in program.types.types() {
-        let mut stack = vec![ty];
+        stack.push(ty);
         while let Some(t) = stack.pop() {
             match t {
                 Type::Vec(_) | Type::Nat => {
-                    return lower_regions_and_finish_inner(
-                        program,
-                        cfg.max_dense_elems,
-                        cfg.max_plan_ops,
-                        cfg.max_nat_support,
-                        seal,
-                    );
+                    return regions();
                 }
                 Type::Fun(a, r) => {
                     stack.push(a);
@@ -117,13 +108,7 @@ fn make_layout_inner(
             n.kind,
             TirKind::If | TirKind::Iter | TirKind::Zero | TirKind::Numeral | TirKind::Succ
         ) {
-            return lower_regions_and_finish_inner(
-                program,
-                cfg.max_dense_elems,
-                cfg.max_plan_ops,
-                cfg.max_nat_support,
-                seal,
-            );
+            return regions();
         }
         todo.extend(n.children.iter().copied());
     }

@@ -17,6 +17,8 @@ pub mod verify;
 
 #[cfg(kani)]
 mod kani;
+#[cfg(kani)]
+mod kani_support;
 
 pub use ast::{pretty_program, Expr, ExternDecl, HoleSpec, Program};
 pub use check::{check, check_source};

@@ -36,6 +36,19 @@ pub fn normalize_with_hook(
     let mut types: TypeArena = program.types.clone();
     let mut contexts: CtxArena = program.contexts.clone();
 
+    let mut snapshot = TypedProgram {
+        name: program.name.clone(),
+        ty: program.ty,
+        root: program.root,
+        source: program.source.clone(),
+        filename: program.filename.clone(),
+        types: TypeArena::default(),
+        contexts: CtxArena::default(),
+        nodes: Vec::new(),
+        shared: std::collections::BTreeSet::new(),
+        externs: program.externs.clone(),
+    };
+
     let mut names: SmallMap<u32, String> = SmallMap::new();
     let mut binder_order: Vec<u32> = Vec::new();
     let mut binder_types: SmallMap<u32, Type> = SmallMap::new();
@@ -111,7 +124,7 @@ pub fn normalize_with_hook(
 
     let mut spend = |site: NodeId, nodes_ref: &[TirNode]| -> Result<(), RumError> {
         work = work.saturating_add(1);
-        *growth.entry(site.0).or_insert(0) += 1;
+        *growth.get_or_insert_with(site.0, || 0) += 1;
         if work > max_plan_ops {
             let largest_id = growth
                 .iter()
@@ -531,18 +544,9 @@ pub fn normalize_with_hook(
                             .get(nodes[site.0 as usize].ty)
                             .cloned()
                             .unwrap_or(Type::Bool);
-                        let snapshot = TypedProgram {
-                            name: program.name.clone(),
-                            ty: program.ty,
-                            root: program.root,
-                            source: program.source.clone(),
-                            filename: program.filename.clone(),
-                            types: types.clone(),
-                            contexts: contexts.clone(),
-                            nodes: nodes.clone(),
-                            shared: std::collections::BTreeSet::new(),
-                            externs: program.externs.clone(),
-                        };
+                        snapshot.types = std::mem::take(&mut types);
+                        snapshot.contexts = std::mem::take(&mut contexts);
+                        snapshot.nodes = std::mem::take(&mut nodes);
                         if let Some(hook) = on_verify.as_deref_mut() {
                             let bt: std::collections::BTreeMap<u32, (String, Type)> =
                                 bindings.iter().map(|(&k, v)| (k, v.clone())).collect();
@@ -552,6 +556,9 @@ pub fn normalize_with_hook(
                                 &snapshot, res_id, &site_ty, &expected, &bindings,
                             )?;
                         }
+                        types = std::mem::take(&mut snapshot.types);
+                        contexts = std::mem::take(&mut snapshot.contexts);
+                        nodes = std::mem::take(&mut snapshot.nodes);
                     }
                     reductions.insert(pair, res_id);
                 }
@@ -590,16 +597,12 @@ pub fn normalize_with_hook(
         .filter(|id| reachable.contains(id))
         .collect();
     let result = TypedProgram {
-        name: program.name.clone(),
-        ty: program.ty,
         root,
-        source: program.source.clone(),
-        filename: program.filename.clone(),
         types,
         contexts,
         nodes,
         shared: final_shared.into_iter().collect(),
-        externs: program.externs.clone(),
+        ..snapshot
     };
     verify_tir(&result)?;
     Ok(result)
@@ -808,40 +811,55 @@ pub fn multilinear_slots(program: &TypedProgram) -> Result<Vec<usize>, RumError>
 }
 
 fn disjoint_sorted(a: &[u32], b: &[u32]) -> bool {
-    let mut i = 0;
-    let mut j = 0;
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
+    let mut ai = a.iter();
+    let mut bi = b.iter();
+    let (Some(mut av), Some(mut bv)) = (ai.next(), bi.next()) else {
+        return true;
+    };
+    loop {
+        match av.cmp(bv) {
             std::cmp::Ordering::Equal => return false,
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Less => match ai.next() {
+                Some(v) => av = v,
+                None => return true,
+            },
+            std::cmp::Ordering::Greater => match bi.next() {
+                Some(v) => bv = v,
+                None => return true,
+            },
         }
     }
-    true
 }
 
 fn merge_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut i = 0;
-    let mut j = 0;
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
+    let mut ai = a.iter().copied();
+    let mut bi = b.iter().copied();
+    let (mut next_a, mut next_b) = (ai.next(), bi.next());
+    while let (Some(av), Some(bv)) = (next_a, next_b) {
+        match av.cmp(&bv) {
             std::cmp::Ordering::Less => {
-                out.push(a[i]);
-                i += 1;
+                out.push(av);
+                next_a = ai.next();
             }
             std::cmp::Ordering::Greater => {
-                out.push(b[j]);
-                j += 1;
+                out.push(bv);
+                next_b = bi.next();
             }
             std::cmp::Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
+                out.push(av);
+                next_a = ai.next();
+                next_b = bi.next();
             }
         }
     }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
+    if let Some(av) = next_a {
+        out.push(av);
+        out.extend(ai);
+    }
+    if let Some(bv) = next_b {
+        out.push(bv);
+        out.extend(bi);
+    }
     out
 }

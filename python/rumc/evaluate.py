@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from .errors import RumEvalError
 from .frontend import BOOL, NAT, IrViolation, Node, Type, TypedProgram, verify_tir
@@ -89,62 +90,66 @@ def _enter(fn: Value, value: Value) -> tuple[Node, _Scope] | Value:
     return fn.fn.children[0], _Scope(env, fn.holes)
 
 
+_Task = (
+    tuple[Literal["visit", "resume"], Node, _Scope]
+    | tuple[Literal["step"], Node, _Scope, int]
+)
+
+
 def _run(root: Node, bindings: _Scope) -> Value:
-    # Iteration's continuation holds the remaining count, not an unrolled
-    # stack of applications. No Python recursion or artificial Nat cutoff.
-    work: list[tuple[Node, _Scope, str, int]] = [(root, bindings, "visit", 0)]
+    # Iteration retains only the remaining count, not an unrolled stack.
+    work: list[_Task] = [("visit", root, bindings)]
     values: list[Value] = []
     while work:
-        node, env, action, remaining = work.pop()
-        if action == "apply":
-            arg, fn = values.pop(), values.pop()
-            target = _enter(fn, arg)
-            if isinstance(target, tuple):
-                body, scope = target
-                work.append((body, scope, "visit", 0))
-            else:
-                values.append(target)
-        elif action == "succ":
-            operand = values.pop()
-            if not isinstance(operand, VNat):
-                raise RumEvalError(f"non-Nat successor at node {node.id}")
-            values.append(VNat(operand.n + 1))
-        elif action == "count":
-            count = values.pop()
-            if not isinstance(count, VNat):
-                raise RumEvalError(f"non-Nat count at node {node.id}")
-            work.extend(
-                ((node, env, "step", count.n), (node.children[1], env, "visit", 0))
-            )
-        elif action == "step":
+        task = work.pop()
+        if task[0] == "step":
+            _, node, env, remaining = task
             if remaining:
                 assert node.binder is not None
                 work.extend(
                     (
-                        (node, env, "step", remaining - 1),
+                        ("step", node, env, remaining - 1),
                         (
+                            "visit",
                             node.children[2],
                             _Scope({node.binder: values.pop()}, env.holes),
-                            "visit",
-                            0,
                         ),
                     )
                 )
-        elif action == "select":
-            pred = values.pop()
-            if not isinstance(pred, (VTrue, VFalse)):
-                raise RumEvalError(f"non-Boolean condition at node {node.id}")
-            work.append(
-                (node.children[1 if isinstance(pred, VTrue) else 2], env, "visit", 0)
-            )
-        elif node.kind == "If":
-            work.extend(((node, env, "select", 0), (node.children[0], env, "visit", 0)))
+            continue
+        action, node, env = task
+        if action == "resume":
+            operand = values.pop()
+            if node.kind == "App":
+                target = _enter(values.pop(), operand)
+                if isinstance(target, tuple):
+                    work.append(("visit", *target))
+                else:
+                    values.append(target)
+            elif node.kind == "Succ":
+                if not isinstance(operand, VNat):
+                    raise RumEvalError(f"non-Nat successor at node {node.id}")
+                values.append(VNat(operand.n + 1))
+            elif node.kind == "Iter":
+                if not isinstance(operand, VNat):
+                    raise RumEvalError(f"non-Nat count at node {node.id}")
+                work.extend(
+                    (("step", node, env, operand.n), ("visit", node.children[1], env))
+                )
+            else:
+                if not isinstance(operand, (VTrue, VFalse)):
+                    raise RumEvalError(f"non-Boolean condition at node {node.id}")
+                work.append(
+                    (
+                        "visit",
+                        node.children[1 if isinstance(operand, VTrue) else 2],
+                        env,
+                    )
+                )
+        elif node.kind in ("If", "Succ", "Iter"):
+            work.extend((("resume", node, env), ("visit", node.children[0], env)))
         elif node.kind in ("Zero", "Numeral"):
             values.append(VNat(int(node.name or "0")))
-        elif node.kind == "Succ":
-            work.extend(((node, env, "succ", 0), (node.children[0], env, "visit", 0)))
-        elif node.kind == "Iter":
-            work.extend(((node, env, "count", 0), (node.children[0], env, "visit", 0)))
         elif node.kind == "Var":
             if node.binder is None or node.binder not in env.bindings:
                 raise RumEvalError(f"unbound variable at node {node.id}")
@@ -161,9 +166,9 @@ def _run(root: Node, bindings: _Scope) -> Value:
             fn_node, arg_node = node.children
             work.extend(
                 (
-                    (node, env, "apply", 0),
-                    (arg_node, env, "visit", 0),
-                    (fn_node, env, "visit", 0),
+                    ("resume", node, env),
+                    ("visit", arg_node, env),
+                    ("visit", fn_node, env),
                 )
             )
         else:
@@ -177,11 +182,7 @@ def evaluate(
     *,
     holes: Mapping[str, Callable[[Value], Value]] | None = None,
 ) -> Value:
-    """Evaluate the source with explicit, deterministic functions for its externs.
-
-    Programs with externs go beyond the papers' theorems, including when
-    external functions run inside an iteration.
-    """
+    """Evaluate the source with explicit, deterministic functions for its externs."""
     try:
         verify_tir(program)
     except IrViolation as err:

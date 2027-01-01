@@ -10,7 +10,12 @@ if [ -z "$LEAN_BIN" ]; then
   echo "lean mutants: lean binary not found"
   exit 1
 fi
-BASE_LEAN_PATH="$(taskset -c 0-7 lake env printenv LEAN_PATH)"
+LEAN_CPUS="$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:8])))')" || exit 1
+if [ -z "$LEAN_CPUS" ]; then
+  echo "lean mutants: failed to resolve inherited CPU affinity" >&2
+  exit 1
+fi
+BASE_LEAN_PATH="$(taskset -c "$LEAN_CPUS" lake env printenv LEAN_PATH)"
 if [ -z "$BASE_LEAN_PATH" ]; then
   echo "lean mutants: failed to resolve LEAN_PATH"
   exit 1
@@ -97,7 +102,7 @@ PY
   local fail_log=""
   local fail_rc=0
 
-  taskset -c 0-7 env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$work" "$work/$rel_file" -o "$out_olean" >"$log" 2>&1
+  taskset -c "$LEAN_CPUS" env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$work" "$work/$rel_file" -o "$out_olean" >"$log" 2>&1
   local rc=$?
   if [ "$rc" != "0" ]; then
     fail_file="$rel_file"
@@ -107,7 +112,7 @@ PY
     for dep in $check_dep_rel; do
       local dep_olean="$work/out/${dep%.lean}.olean"
       local dep_log="$work/$(basename "$dep").log"
-      taskset -c 0-7 env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$LEAN_DIR" "$LEAN_DIR/$dep" -o "$dep_olean" >"$dep_log" 2>&1
+      taskset -c "$LEAN_CPUS" env LEAN_PATH="$lpath" timeout 120 "$LEAN_BIN" -R "$LEAN_DIR" "$LEAN_DIR/$dep" -o "$dep_olean" >"$dep_log" 2>&1
       local drc=$?
       if [ "$drc" != "0" ]; then
         fail_file="$dep"

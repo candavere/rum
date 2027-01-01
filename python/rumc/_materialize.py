@@ -19,13 +19,28 @@ _CPU = (torch.float32, torch.float64)
 _CUDA = (*_CPU, torch.float16, torch.bfloat16)
 
 
+def device_mismatch(name: str, expected: Tensor, actual: Tensor) -> RumDeviceError:
+    message = (
+        f"{name} expected {expected.device} {expected.dtype}, "
+        f"found {actual.device} {actual.dtype}"
+    )
+    if actual.device.type not in ("cpu", "cuda"):
+        message += "; supported devices: (cpu, cuda)"
+    return RumDeviceError(message)
+
+
 def validate_pair(device: torch.device, dtype: torch.dtype) -> None:
+    if device.type not in ("cpu", "cuda"):
+        raise RumDeviceError(
+            f"unsupported device {device}; supported devices: (cpu, cuda)",
+            "Use a device in (cpu, cuda) with CPU float32/float64 or CUDA float16/bfloat16/float32/float64.",
+        )
     if not (
         (device.type == "cpu" and dtype in _CPU)
         or (device.type == "cuda" and dtype in _CUDA)
     ):
         raise RumDeviceError(
-            f"unsupported target {device}, {dtype}",
+            f"unsupported target {device}, {dtype}; supported devices: (cpu, cuda)",
             "Use CPU float32/float64 or CUDA float16/bfloat16/float32/float64.",
         )
 
@@ -37,7 +52,9 @@ def target(device: Device, dtype: torch.dtype) -> Tensor:
         validate_pair(dev, dtype)
         return torch.empty(0, device=dev, dtype=dtype)
     except (AssertionError, TypeError, ValueError, RuntimeError) as exc:
-        raise RumDeviceError(f"cannot allocate on {device}, {dtype}: {exc}") from exc
+        raise RumDeviceError(
+            f"cannot allocate on {device}, {dtype}: {exc}; supported devices: (cpu, cuda)"
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -77,46 +94,56 @@ def _schedule(ops: tuple[Op, ...]) -> tuple[Op, ...]:
     return _flatten(ops, compiled)
 
 
+class _MixBranches(NamedTuple):
+    shape: tuple[int, ...]
+    indices: list[int]
+    selector: int
+    yes: list[int]
+    no: list[int]
+
+
 def _flatten(
     ops: tuple[Op, ...], compiled: dict[int, tuple[Op, ...]]
 ) -> tuple[Op, ...]:
     # Translate verified lexical references to a flat, statically ordered tape.
     flat: list[Op] = []
-    work: list[tuple[Op, list[int], tuple[int, ...]]] = []
     refs: list[int] = []
-    mix: list[tuple[int, list[int], list[int]]] = []
-    work.extend((op, refs, ()) for op in reversed(ops))
+    work: list[tuple[Op, list[int], tuple[int, ...]] | _MixBranches] = [
+        (op, refs, ()) for op in reversed(ops)
+    ]
     while work:
-        op, indices, params = work.pop()
-        if op.tag == "Param" and params:
-            indices.append(params[op.slot])
-            continue
-        if op.tag in ("Unfold", "LambdaRegion"):
-            # Schedule the body once. Only its runtime invocation count varies.
-            body = op.branches[0]
-            tape = compiled[id(op)]
-            op = replace(op, branches=(replace(body, plan=tape, result=len(tape) - 1),))
-        if op.tag == "IfRegion":
-            captures = tuple(indices[j] for j in op.args[1:])
-            yes, no = op.branches
-            yes_refs: list[int] = []
-            no_refs: list[int] = []
-            args = [indices[op.args[0]]]
-            # A synthetic tape op receives the two branch result references
-            # from append-only lists after both branch plans have executed.
-            work.append((Op("Mix", (), op.shape), indices, ()))
-            work.extend((q, no_refs, captures) for q in reversed(no.plan))
-            work.extend((q, yes_refs, captures) for q in reversed(yes.plan))
-            mix.append((args[0], yes_refs, no_refs))
-            continue
-        if op.tag == "Mix":
-            selector, then_refs, else_refs = mix.pop()
-            lowered = replace(
-                op,
-                tag="MixNat" if op.shape == (-1,) else "Mix",
-                args=(selector, then_refs[-1], else_refs[-1]),
+        task = work.pop()
+        if isinstance(task, _MixBranches):
+            lowered = Op(
+                "MixNat" if task.shape == (-1,) else "Mix",
+                (task.selector, task.yes[-1], task.no[-1]),
+                task.shape,
             )
+            indices = task.indices
         else:
+            op, indices, params = task
+            if op.tag == "Param" and params:
+                indices.append(params[op.slot])
+                continue
+            if op.tag in ("Unfold", "LambdaRegion"):
+                body = op.branches[0]
+                tape = compiled[id(op)]
+                op = replace(
+                    op, branches=(replace(body, plan=tape, result=len(tape) - 1),)
+                )
+            if op.tag == "IfRegion":
+                captures = tuple(indices[j] for j in op.args[1:])
+                yes, no = op.branches
+                yes_refs: list[int] = []
+                no_refs: list[int] = []
+                work.append(
+                    _MixBranches(
+                        op.shape, indices, indices[op.args[0]], yes_refs, no_refs
+                    )
+                )
+                work.extend((q, no_refs, captures) for q in reversed(no.plan))
+                work.extend((q, yes_refs, captures) for q in reversed(yes.plan))
+                continue
             lowered = replace(op, args=tuple(indices[j] for j in op.args))
         indices.append(len(flat))
         flat.append(lowered)
@@ -182,6 +209,32 @@ class Binding(NamedTuple):
     normalize: bool
 
 
+def check_hole_output(
+    name: str, expected: Tensor, out: object, n: int, width: int | None, limit: int
+) -> Tensor:
+    if not isinstance(out, Tensor) or out.ndim != 2 or out.shape[0] != n:
+        found = tuple(out.shape) if isinstance(out, Tensor) else type(out).__name__
+        raise RumLinkError(
+            f"hole {name} expected batch {n} and one feature axis, found {found}"
+        )
+    if out.device != expected.device or out.dtype != expected.dtype:
+        raise device_mismatch(f"hole {name}", expected, out)
+    if width is None:
+        if not 1 <= out.shape[-1] <= limit:
+            raise RumShapeError(
+                f"hole {name} expected Nat support 1..{limit}, found {out.shape[-1]}"
+            )
+    elif out.shape[-1] != width:
+        raise RumLinkError(
+            f"hole {name} expected {(n, width)}, found {tuple(out.shape)}"
+        )
+    if out.layout != torch.strided:
+        raise RumLinkError(
+            f"hole {name} expected a strided tensor, found {out.layout}"
+        )
+    return out
+
+
 def _invoke(
     binding: Binding,
     arg: Tensor,
@@ -196,24 +249,9 @@ def _invoke(
     if not batch:
         x = x.unsqueeze(0)
     out = binding.module(x.clone())
-    if not isinstance(out, Tensor) or out.ndim != 2 or out.shape[0] != n:
-        found = tuple(out.shape) if isinstance(out, Tensor) else type(out).__name__
-        raise RumLinkError(
-            f"hole {binding.name} expected batch {n} and one feature axis, found {found}"
-        )
-    if out.device != x.device or out.dtype != x.dtype:
-        raise RumDeviceError(
-            f"hole {binding.name} expected {x.device} {x.dtype}, found {out.device} {out.dtype}"
-        )
-    if shape == (-1,):
-        if not 1 <= out.shape[-1] <= limit:
-            raise RumShapeError(
-                f"hole {binding.name} expected Nat support 1..{limit}, found {out.shape[-1]}"
-            )
-    elif out.shape[-1] != prod(shape):
-        raise RumLinkError(
-            f"hole {binding.name} expected {(n, prod(shape))}, found {tuple(out.shape)}"
-        )
+    out = check_hole_output(
+        binding.name, x, out, n, None if shape == (-1,) else prod(shape), limit
+    )
     if binding.normalize:
         out = torch.softmax(out, dim=-1)
     return out.reshape(batch + ((out.shape[-1],) if shape == (-1,) else shape))
@@ -423,3 +461,44 @@ def execute(
             raise ValueError(f"unknown tensor operation {op.tag}")
         values.append(result)
     raise ValueError("layout has no output")
+
+
+@dataclass(frozen=True)
+class DirectIfPlan:
+    hole_slot: int
+    hole_name: str
+    x_shape: tuple[int, ...]
+    x_width: int
+    swap: bool
+    normalize: bool
+
+
+def direct_if_plan(ops: tuple[Op, ...], hole_names: tuple[str, ...]) -> DirectIfPlan | None:
+    if len(ops) != 5 or len(hole_names) != 1:
+        return None
+    op0, op1, op2, op3, op4 = ops
+    if (
+        op0.tag != "Input"
+        or op0.slot != 0
+        or op0.shape != (2,)
+        or op1.tag != "Input"
+        or op1.slot != 1
+        or op1.shape == (-1,)
+        or op2.tag != "Hole"
+        or op2.args != (1,)
+        or op2.shape != op1.shape
+        or op3.tag != "Mix"
+        or op3.args not in ((0, 1, 2), (0, 2, 1))
+        or op3.shape != op1.shape
+        or op4.tag != "Output"
+        or op4.args != (3,)
+    ):
+        return None
+    return DirectIfPlan(
+        hole_slot=op2.slot,
+        hole_name=hole_names[op2.slot],
+        x_shape=op1.shape,
+        x_width=prod(op1.shape),
+        swap=op3.args == (0, 2, 1),
+        normalize=False,
+    )

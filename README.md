@@ -1,51 +1,75 @@
 # rum
 
 rum compiles typed linear rules into differentiable PyTorch modules.
-The compiler front end (lexer, parser, resolver, linear type checker, TIR
-verifier, normalizer, lowering, LIR verifier, layout, and hashing) lives in
-Rust (`crates/rumc-core`, exposed via PyO3 in `crates/rumc-py` as
-`rumc._core`). The Python `rumc` package owns tensor materialization,
-`nn.Module` wrappers, linking, the shared buffer store, the reference
-evaluator, encoding/decoding, certificates, and Lean replay.
 
-It supports Booleans, naturals, opaque `Vec[n]` inputs, typed functions,
-application, soft conditionals and iteration. Each bound variable must be
-used exactly once on each branch path.
+A safety guard can block an action when a detector flags a hazard.
+Otherwise, it passes the policy's decision through.
 
-## Install and run
+```rum
+def guard : Bool -> Bool -> Bool =
+  fun hazard: Bool. fun go: Bool.
+    if hazard then (if go then false else false) else go
+```
 
-Use Python 3.11 or newer in a fresh virtual environment. From this directory:
+With a hazard score of 0.25 and a go score of 0.8, the guard returns a go
+score of 0.6: `(1 - 0.25) * 0.8`.
+
+## Run the guard
+
+Use stable Rust and Python 3.11 through 3.14. For CPU, run this from the
+repository root in a fresh virtual environment:
 
 ```sh
 python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0'
 python -m pip install .
-python -m rumc check examples/identity.rum
+```
+
+```python
+from pathlib import Path
+
+import torch
+import rumc
+from rumc.diagnostics import check_compile
+
+source = Path("examples/guard.rum").read_text()
+guard = rumc.compile(source)
+hazard = torch.tensor([0.25, 0.75])
+go = torch.tensor([0.8, 0.2])
+torch.testing.assert_close(guard(hazard, go), torch.tensor([0.6, 0.4]))
+
+check_compile(guard, hazard, go)
+```
+
+Pass your detector and policy outputs directly to `guard`. Use
+`[true, false]` for Booleans and `[output, input]` for matrices. For batches,
+give every input the same leading dimension.
+See the [guard experiment](experiments/safety_guard/README.md) for training
+and the [Python API](docs/api.md) for linking a PyTorch layer.
+
+## Command line
+
+The CLI takes one JSON argument per input and prints the output coordinates.
+For `Nat`, an integer `k` selects coordinate `k` in a one-hot vector.
+An array supplies the coordinates directly.
+
+```sh
+python -m rumc check examples/guard.rum
 python -m rumc run examples/identity.rum true
 python -m rumc run examples/apply.rum '[[0,1],[1,0]]' true
 python -m rumc run examples/guard.rum '[0.25, 0.75]' '[0.8, 0.2]' --dtype float64
-python -m rumc check examples/parity.rum
 python -m rumc run examples/parity.rum 501
 python -m rumc run examples/parity.rum '[0.1, 0.4, 0.2, 0.3]' --dtype float64
 python -m rumc run examples/add.rum '[0,1]' '[0,0,1,0]'
 python -m rumc lir examples/parity.rum
 ```
 
-Pass one JSON argument per parameter. The Boolean axis is **[true, false]**:
-true is `[1,0]`, false is `[0,1]`.
-Matrices use `[output,input]`. Give every input the same optional leading batch
-size. Nat inputs can have different support lengths even in the same call.
-For CUDA, install the corresponding PyTorch 2.10 CUDA build and pass
-`--device cuda`. With no device argument the CLI uses CPU.
-
-At a Nat input, an integer such as `501` is shorthand for a one-hot vector
-with its 501st zero-based coordinate set. A JSON array provides the actual
-coordinates, so `[0,1]` represents 1 and `[0,0,1,0]` represents 2 with one
-extra zero. The parity example returns `[1.0,0.0]` for 501 (odd) or
-approximately `[0.7,0.3]` for the soft vector above. The addition example
-returns `[0.0,0.0,0.0,1.0,0.0]`, the basis for 3 with trailing padding.
-The CLI prints coordinates, not decoded values.
+The parity rule returns `[1, 0]` for 501 and approximately `[0.7, 0.3]`
+for the soft count above. Addition returns `[0,0,0,1,0]` for 1 + 2,
+preserving the trailing padding.
 
 ## Language
+
+Use each bound variable exactly once per branch.
 
 | Form | Example |
 | --- | --- |
@@ -54,85 +78,105 @@ The CLI prints coordinates, not decoded values.
 | Natural literals and successor | `zero`, `27`, `succ 27` |
 | Function | `fun f: Bool -> Bool. f true` |
 | Application | `(fun x: Bool. x) false` |
-| Opaque vector type | `Vec[3]`, passed as a numeric vector of length 3 |
+| Opaque vector | `Vec[3]` |
 | Strict conditional | `if b then x else (if x then false else true)` |
 | Iteration | `iter n { zero => m ; succ y => succ y }` |
 
-Both conditional branches must use the same linear variables, and the
-selector must use a disjoint set. The selector's true and false coordinates
-weight the two branch outputs; the compiled conditional is not a lazy
-branch. In the guard, a definite hazard returns `[0, g_true + g_false]`
-(false for a normalized decision vector), and a definite absence of hazard
-returns the go input.
+Each branch uses the same variables. The selector uses a separate set.
+Its two coordinates weight the two outputs.
 
-In an iteration, the count must have type `Nat`. The base and body must
-have the same type. The iteration variable is the only linear variable the
-body may use. The body can also call declared external functions.
-For a basis count `k`, the result is the body applied `k` times to the base.
-For a soft count, its coordinates weight all those results, including the
-base at coordinate zero. Nat results of different lengths are zero-padded
-to the longer length before weighting and summing.
+An iteration starts with a base value. Its body can use the current state
+and [external functions](docs/language.md). A count of `k` applies the body
+`k` times. A soft count weights the results of each iteration, starting
+with the base at coordinate zero.
 
-## Limits
+## Devices and graph capture
 
-Nat does not have a fixed semantic cutoff. Execution reads the support
-length from the tensor shape. Successor grows that length by one, and
-iteration work can grow with the count's support. The default
-`max_nat_support=4096` limits the number of coordinates, not the meaning
-of a value. In Python, set the limit with
-`rumc.compile(program, max_nat_support=8192)` if you need a larger budget.
-Exceeding it gives `R0404` when known at compile time or
-`RumShapeError` (`R0701`) for input-dependent shapes. A function over Nat
-can be used internally but cannot cross a boundary that requires a finite
-function matrix (`R0403`).
+| Device | Python dtypes |
+| --- | --- |
+| CPU | `float32`, `float64` |
+| CUDA | `float32`, `float64`, `float16`, `bfloat16` |
 
-Use [the Python API](docs/api.md) to link externs and select a weight mode.
-Default compilation reports `paper_and_tests` for hole-free programs and
-`tests_only` for programs with externs; see [certificates](docs/certificates.md).
-The Lean 4 model in [lean/README.md](lean/README.md) proves multilinearity,
-linking, base-type correctness, and plan-replay soundness for the strict,
-hole-free core fragment, with replay wired through `rumc._replay` for covered
-`Bool`, `Nat`, and `Bool -> Bool` plans; see [proof status](docs/proof.md).
-Automatic copy and discard is not available.
-The shipped Rust and Python implementation is tied to the Lean model by
-differential tests rather than kernel verification. The synthetic guard
-experiment does not establish safety in a real system. Soft inputs are not
-checked for calibration. MIT license.
+With a CUDA build of PyTorch 2.10, use
+`rumc.compile(source, device="cuda", dtype=torch.float16)` for half precision.
+Match each input's device and dtype to the module. A mismatch or an
+unsupported pair raises `RumDeviceError` (`R0702`). The CLI defaults to CPU
+and accepts `--device cuda` with `--dtype float32` or `--dtype float64`.
+
+Pass representative inputs to `check_compile` to find which linked layer
+breaks graph capture. Try each `Nat` support length you use.
+The [CUDA tests](tests/test_cuda.py) exercise `torch.compile(fullgraph=True)`
+and `torch.export` and check for host synchronisation during forward calls.
+
+## Memory and work limits
+
+Set a budget with `rumc.compile(source, max_dense_elems=8192)`.
+
+| Option | Default | Limits |
+| --- | ---: | --- |
+| `max_dense_elems` | 16,777,216 | Elements per dense intermediate, buffer or `to_dense()` result (`R0402`) |
+| `max_nat_support` | 4,096 | Coordinates per natural number (`R0404`) |
+| `max_plan_ops` | 1,048,576 | Plan operations (`R0405`) |
+
+Call the module directly if `to_dense()` exceeds your budget. For example,
+the identity on `Vec[8192]` passes its input through, but its dense matrix
+needs 67,108,864 elements, four times the default limit.
+
+The compiler limits fused `einsum` expressions to 52 distinct labels
+(`R0402`). Split larger contractions into smaller functions. A dimension
+overflow raises `R0401`.
+
+A count of 501 needs 502 coordinates. Successor adds one coordinate.
+Inputs can have different support lengths. An oversized `Nat` input raises
+`RumShapeError` (`R0701`). Keep functions over `Nat` inside the program
+when a boundary requires a finite function matrix (`R0403`).
+
+## Guarantees
+
+The proofs cover the strict core, not external modules or real-world safety.
+
+Differential tests compare the Rust and Python implementations with the
+Lean model. Calibrate soft inputs before use.
+
+By default, [certificates](docs/certificates.md) report `paper_and_tests`
+for programs without externs and `tests_only` for programs with externs.
+See [proof status](docs/proof.md) for Lean replay.
 
 ## Development checks
 
-Use Python 3.12, Rust stable (via `rust-toolchain.toml`), Git, and uv.
+The [Rust front end](crates/rumc-core) parses, checks and lowers each rule.
+The [Python package](python/rumc) builds PyTorch modules from that plan.
 
-Rust checks:
-
-```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check
-```
-
-Fuzzing uses the dated nightly pinned in
-`crates/rumc-core/fuzz/rust-toolchain.toml`:
-
-```sh
-cargo fuzz run --manifest-path crates/rumc-core/fuzz/Cargo.toml parse -- -max_total_time=15
-cargo fuzz run --manifest-path crates/rumc-core/fuzz/Cargo.toml check -- -max_total_time=15
-```
-
-Python, stub/schema drift, Lean differential, and CPU checks:
+Use Python 3.12, stable Rust, Git, uv and just. Run `lake build Rum rumlean`
+in `lean/` for the [Lean checks](lean/README.md).
 
 ```sh
 uv sync --locked --extra cpu --group dev --group test
 just check-cpu
-uv run python tools/check_lean_diff.py
 ```
 
-For CUDA checks, install the CUDA dependencies with `--extra cu128` instead of
-`--extra cpu`, then run `just check` on a system with a working CUDA device.
-The CUDA tests fail if the device is unavailable.
+For `just check`, replace `--extra cpu` with `--extra cu128`, use a CUDA host,
+and set `RUM_TLC_JAR` to a local TLC 1.7.4 JAR with Java 21 for the
+[linker model](docs/shared-buffers.md). Install `cargo-deny` and Kani for
+Rust checks. Fuzzing uses `cargo-fuzz` and the
+[pinned nightly](crates/rumc-core/fuzz/rust-toolchain.toml).
+Run the longer checks separately. Compare elapsed time with the targets below.
 
-The Lean model builds with `elan` and `lake build` inside `lean/`.
-The CUDA check also requires Java 21 and the local TLC 1.7.4 JAR.
-Set `RUM_TLC_JAR` to its path. The CPU check also runs TLC when the JAR is
-configured. See [shared buffers](docs/shared-buffers.md).
+| Command | What it runs | Target | Report under `results/` |
+| --- | --- | --- | --- |
+| `just bench` | All seven benchmarks on a CUDA host | Per benchmark | `benches.json` |
+| `just check-timed` | Local check durations, including CUDA | 20 min | `check-timings.json` |
+| `just nightly` | Property tests, Z3 agreement, Kani and fuzzing | 3 h | `nightly-timings.json` |
+| `just weekly` | Mutation checks, fuzzing and a clean Lean build | 12 h | `weekly-timings.json` |
+
+The [benchmark suite](benches/run_benches.py) covers parsing through layout
+(P1), import time (P2), a direct conditional against handwritten PyTorch
+(P3), CUDA synchronisation (P4), graph capture and export (P5), budget
+errors (P6) and natural number iteration (P7).
+
+By default, `just bench` requests 30 repetitions after warmup and reports
+medians, interquartile ranges and `MET` or `MISSED` for each target.
+P4 times how long the host takes to queue work and checks for synchronisation.
+The benchmark command in `just check` fails on a P4 or P5 miss.
+
+[MIT license](LICENSE).

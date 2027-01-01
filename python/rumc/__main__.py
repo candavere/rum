@@ -7,7 +7,10 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    import torch
 
 from . import __version__, check, parse, pretty, verify_tir
 from .errors import RumError, RumShapeError
@@ -51,8 +54,13 @@ def _numbers(x: object) -> bool:
 
 
 def _input(
-    text: str, index: int, *, device: Any, dtype: Any, natural: bool = False
-) -> Any:
+    text: str,
+    index: int,
+    *,
+    device: str | torch.device,
+    dtype: torch.dtype,
+    natural: bool = False,
+) -> torch.Tensor:
     import torch
 
     value = json.loads(text)
